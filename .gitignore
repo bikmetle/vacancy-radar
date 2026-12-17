@@ -6,3 +6,4 @@ hh-login/
 .local
 vacancies.db
 __pycache__/
+.vscode/
