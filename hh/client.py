@@ -8,7 +8,7 @@ from html import unescape
 import requests
 from bs4 import BeautifulSoup
 
-from .auth import DEFAULT_AUTH_DIR, LoginError, load_auth, login
+from .auth import DEFAULT_AUTH_DIR, LoginError, load_auth, login_from_env
 
 log = logging.getLogger(__name__)
 
@@ -171,11 +171,11 @@ class HH:
             hh = cls(*load_auth(auth_dir))
         except LoginError:
             log.info("no saved credentials - logging in")
-            return cls(*login(auth_dir=auth_dir))
+            return cls(*login_from_env(auth_dir=auth_dir))
 
         if not hh.is_authenticated():
             log.info("saved credentials expired - logging in")
-            return cls(*login(auth_dir=auth_dir))
+            return cls(*login_from_env(auth_dir=auth_dir))
         return hh
 
     def is_authenticated(self):

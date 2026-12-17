@@ -47,8 +47,15 @@ BROWSER_HEADERS = {
 }
 
 
+MAX_LOGIN_ATTEMPTS = 5
+
+
 class LoginError(Exception):
     pass
+
+
+class CodeRejectedError(LoginError):
+    """hh.ru refused the code (wrong, expired, ...). Worth retrying with another one."""
 
 
 def load_auth(auth_dir=DEFAULT_AUTH_DIR):
@@ -147,24 +154,52 @@ def submit_code(session, email, code):
     _check_not_bot(data, "submit code")
     if not data.get("success"):
         key = (data.get("verification") or {}).get("key") or data.get("key") or data
-        raise LoginError(f"code rejected: {key}")
+        raise CodeRejectedError(f"code rejected: {key}")
     return data
+
+
+def terminal_code(attempt, max_attempts, error):
+    """Default `get_code`: ask on the terminal."""
+    if error:
+        print(f"Attempt {attempt - 1}/{max_attempts} failed: {error}")
+    return input("Enter the code from the email: ")
 
 
 def login(
     email=None,
     auth_dir=DEFAULT_AUTH_DIR,
-    get_code: Callable[[], str] = lambda: input("Enter the code from the email: "),
+    get_code: Callable[[int, int, "str | None"], str] = terminal_code,
+    notify: "Callable[[str], None] | None" = None,
+    max_attempts=MAX_LOGIN_ATTEMPTS,
 ):
     """Log in with an emailed one-time code and save cookies and headers.
 
     `email` defaults to HH_EMAIL from .env. Returns (cookies, headers).
+
+    `get_code(attempt, max_attempts, last_error)` supplies the code; `last_error` is None on
+    the first attempt, otherwise why the previous code failed. A rejected code is retried
+    with a new one up to `max_attempts` times in total; any other failure ends the login.
+    `notify(text)`, if given, is told when the login succeeds or finally fails.
     """
+    notify = notify or (lambda text: None)
     load_dotenv(PROJECT_ROOT / ".env")
     email = (email or os.getenv("HH_EMAIL", "")).strip()
     if not email:
         raise LoginError("HH_EMAIL is not set in .env (add a line: HH_EMAIL=you@example.com)")
 
+    try:
+        cookies, headers = _login(email, get_code, max_attempts)
+    except LoginError as e:
+        notify(f"hh.ru login failed: {e}")
+        raise
+    save_auth(cookies, headers, auth_dir)
+    message = f"Logged in. Saved {len(cookies)} cookies and {len(headers)} headers to {auth_dir}"
+    print(message)
+    notify("hh.ru login succeeded.")
+    return cookies, headers
+
+
+def _login(email, get_code, max_attempts):
     session = requests.Session()
     session.headers.update(BROWSER_HEADERS)
 
@@ -175,7 +210,18 @@ def login(
 
     print(f"Requesting login code for {email} ...")
     request_code(session, email)
-    submit_code(session, email, get_code().strip())
+
+    error = None
+    for attempt in range(1, max_attempts + 1):
+        code = get_code(attempt, max_attempts, error).strip()
+        try:
+            submit_code(session, email, code)
+            break
+        except CodeRejectedError as e:
+            error = str(e)
+            log.warning("login attempt %d/%d failed: %s", attempt, max_attempts, error)
+    else:
+        raise LoginError(f"giving up after {max_attempts} attempts; last error: {error}")
 
     if not any(c.name == "hhtoken" for c in session.cookies):
         raise LoginError("code accepted but no hhtoken cookie was set - login probably failed")
@@ -186,7 +232,16 @@ def login(
         if "hh.ru" in c.domain
     ]
     headers = [{"name": k, "value": v} for k, v in BROWSER_HEADERS.items()]
-
-    save_auth(cookies, headers, auth_dir)
-    print(f"Logged in. Saved {len(cookies)} cookies and {len(headers)} headers to {auth_dir}")
     return cookies, headers
+
+
+def login_from_env(email=None, auth_dir=DEFAULT_AUTH_DIR, terminal=False):
+    """`login()` with codes entered through Telegram when REDIS_URL is set, else on the terminal."""
+    from . import bridge  # imported lazily so plain terminal use does not need redis running
+
+    load_dotenv(PROJECT_ROOT / ".env")
+    email = (email or os.getenv("HH_EMAIL", "")).strip()
+    if terminal or not bridge.is_configured():
+        return login(email, auth_dir)
+    tg = bridge.TelegramBridge()
+    return login(email, auth_dir, get_code=tg.code_getter(email), notify=tg.send)

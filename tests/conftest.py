@@ -1,0 +1,38 @@
+import fakeredis
+import fakeredis.aioredis
+import pytest
+
+from hh import auth, bridge
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(monkeypatch):
+    """No test may read the real .env or talk to the real environment."""
+    monkeypatch.setattr(auth, "load_dotenv", lambda *a, **k: None)
+    for var in ("HH_EMAIL", "REDIS_URL", "HH_REDIS_PREFIX", "HH_CODE_TIMEOUT", "HH_DB_URL"):
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture
+def redis_server():
+    return fakeredis.FakeServer()
+
+
+@pytest.fixture
+def sync_redis(redis_server):
+    return fakeredis.FakeRedis(server=redis_server, decode_responses=True)
+
+
+@pytest.fixture
+def async_redis(redis_server):
+    return fakeredis.aioredis.FakeRedis(server=redis_server, decode_responses=True)
+
+
+@pytest.fixture
+def keys():
+    return bridge.Keys("test")
+
+
+@pytest.fixture
+def tg(sync_redis):
+    return bridge.TelegramBridge(timeout=5, prefix="test", client=sync_redis)
