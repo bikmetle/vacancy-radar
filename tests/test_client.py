@@ -109,6 +109,24 @@ class TestSearch:
         hh.get_vacancy_ids()
         assert "page" not in calls[0]["params"]
 
+    def test_search_page_returns_session_id(self, hh, monkeypatch):
+        sid = "65a60921-4254-4c72-bdf1-ab0635e495e0"
+        html = card(1) + f'<a href="/search/vacancy?page=1&amp;search_session_id={sid}">2</a>'
+        stub_get(hh, monkeypatch, Resp(html))
+        page = hh.get_search_page()
+        assert page.ids == ["1"] and page.session_id == sid
+
+    def test_session_id_is_read_from_embedded_state(self):
+        sid = "65a60921-4254-4c72-bdf1-ab0635e495e0"
+        html = f"&#34;saved_search_id&#34;:null,&#34;search_session_id&#34;:&#34;{sid}&#34;,"
+        assert client.parse_search_session_id(html) == sid
+        assert client.parse_search_session_id("<html></html>") is None
+
+    def test_session_id_is_sent_back_for_next_page(self, hh, monkeypatch):
+        calls = stub_get(hh, monkeypatch, Resp(card(1)))
+        hh.get_search_page(page=1, search_session_id="abc")
+        assert calls[0]["params"]["search_session_id"] == "abc" and calls[0]["params"]["page"] == 1
+
     def test_empty_results_raise(self, hh, monkeypatch):
         stub_get(hh, monkeypatch, Resp("<html></html>"))
         with pytest.raises(VacancyIdsNotFoundError):

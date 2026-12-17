@@ -51,11 +51,15 @@ def scan(hh, session_factory=None, max_pages=DEFAULT_MAX_PAGES, delay=DEFAULT_DE
     result = ScanResult()
 
     ids = []
+    session_id = None  # from page 0; the site sends it back on every following page
     for page in range(max_pages):
+        params = {**search, "search_session_id": session_id} if session_id else search
         try:
-            ids.extend(hh.get_vacancy_ids(page, **search))
+            found = hh.get_search_page(page, **params)
         except VacancyIdsNotFoundError:
             break
+        ids.extend(found.ids)
+        session_id = session_id or found.session_id
         result.pages += 1
     ids = list(dict.fromkeys(int(i) for i in ids))  # drop duplicates, keep order
     result.found = len(ids)

@@ -3,6 +3,7 @@ import json
 import logging
 import re
 from datetime import datetime
+from typing import NamedTuple
 from html import unescape
 
 import requests
@@ -19,18 +20,44 @@ CHATIK_URL = "https://chatik.hh.ru"
 # it sets these itself, and e.g. "br"/"zstd" encodings it cannot decode.
 _SKIP_HEADERS = {"cookie", "host", "content-length", "accept-encoding", "connection"}
 
+# Mirrors a search made in the browser. `search_field` is repeated in the URL, which
+# `requests` does by itself when given a list. `search_period=1` is "last day" - enough
+# for a scan every 12 hours, and the scan skips ids it already knows.
 DEFAULT_SEARCH = {
-    "enable_snippets": "false",
-    "L_save_area": "true",
-    "experience": "between3And6",
-    "search_field": "name",
+    "items_on_page": "20",
+    "ored_clusters": "true",
+    "search_field": ["name", "description"],
     "work_format": "REMOTE",
-    "text": "python developer",
+    "search_period": "1",
+    "text": "Python developer",
+    "experience": "between3And6",
+    "enable_snippets": "false",
+    "hhtmFrom": "vacancy_search_list",
+    "hhtmFromLabel": "chip_filter",
+    "hhtmSource": "vacancy_search_list",
+    "hhtmSourceLabel": "vacancy_search_list",
 }
 
 
 class VacancyIdsNotFoundError(Exception):
     pass
+
+
+class SearchPage(NamedTuple):
+    ids: list
+    session_id: str | None  # `search_session_id` to send when asking for the next pages
+
+
+# The id appears in the pager links (`...&search_session_id=<uuid>`) and in the embedded
+# state (`&#34;search_session_id&#34;:&#34;<uuid>&#34;`).
+_SEARCH_SESSION_RE = re.compile(
+    r'search_session_id(?:=|(?:"|&quot;|&#34;):\s*(?:"|&quot;|&#34;))([0-9a-f-]{36})'
+)
+
+
+def parse_search_session_id(html):
+    match = _SEARCH_SESSION_RE.search(html)
+    return match.group(1) if match else None
 
 
 def parse_applicable_vacancy_ids(html):
@@ -209,9 +236,11 @@ class HH:
         log.info("auth check status=%s", response.status_code)
         return response.status_code == 200
 
-    def get_vacancy_ids(self, page=None, **search):
-        """Ids of applicable vacancies on one search-results page.
+    def get_search_page(self, page=None, **search):
+        """One search-results page: applicable vacancy ids and the search session id.
 
+        `page` is 0-based. To walk the pages like the site does, take `session_id` from
+        page 0 and pass it back as `search_session_id=` for the next pages.
         `search` overrides DEFAULT_SEARCH params (e.g. text="django").
         Raises VacancyIdsNotFoundError when the page has none (usually: no more pages).
         """
@@ -226,7 +255,11 @@ class HH:
         log.info("found %d vacancies with Откликнуться", len(ids))
         if not ids:
             raise VacancyIdsNotFoundError
-        return ids
+        return SearchPage(ids, parse_search_session_id(response.text))
+
+    def get_vacancy_ids(self, page=None, **search):
+        """Ids of applicable vacancies on one search-results page (see `get_search_page`)."""
+        return self.get_search_page(page, **search).ids
 
     def get_vacancy(self, vacancy_id, query=DEFAULT_SEARCH["text"]):
         """Structured vacancy fields (see `parse_vacancy_page`), or None if the page has none."""

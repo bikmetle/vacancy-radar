@@ -2,6 +2,7 @@ import pytest
 from sqlalchemy.orm import sessionmaker
 
 from hh import VacancyIdsNotFoundError, db, scan
+from hh.client import SearchPage
 
 
 class FakeHH:
@@ -11,13 +12,13 @@ class FakeHH:
         self.pages, self.vacancies, self.search_error = pages, vacancies or {}, search_error
         self.search_calls, self.fetched = [], []
 
-    def get_vacancy_ids(self, page=None, **search):
+    def get_search_page(self, page=None, **search):
         self.search_calls.append((page, search))
         if self.search_error:
             raise self.search_error
         if page >= len(self.pages):
             raise VacancyIdsNotFoundError
-        return list(self.pages[page])
+        return SearchPage(list(self.pages[page]), "sess-1")
 
     def get_vacancy(self, vacancy_id, query=None):
         self.fetched.append(vacancy_id)
@@ -93,6 +94,12 @@ def test_respects_max_pages(factory):
     hh = FakeHH([[1], [2], [3], [4]])
     result = run(hh, factory, max_pages=2)
     assert result.pages == 2 and [c[0] for c in hh.search_calls] == [0, 1]
+
+
+def test_search_session_id_from_first_page_is_sent_on_next_pages(factory):
+    hh = FakeHH([[1], [2], [3]])
+    run(hh, factory)
+    assert [c[1].get("search_session_id") for c in hh.search_calls[:3]] == [None, "sess-1", "sess-1"]
 
 
 def test_search_params_are_forwarded(factory):
