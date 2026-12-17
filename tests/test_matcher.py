@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -22,7 +23,8 @@ class FakeLLM:
         self.calls = []
         self.chat = SimpleNamespace(completions=self)
 
-    def create(self, model, messages):
+    async def create(self, model, messages):
+        await asyncio.sleep(0)
         self.calls.append((model, messages))
         title = messages[1]["content"].splitlines()[0].removeprefix("Title: ")
         value = self.answers.get(title, self.default)
@@ -103,7 +105,7 @@ class TestEvaluate:
     def test_cv_is_in_the_system_prompt_and_vacancy_in_the_user_message(self, factory):
         add(factory, 1)
         llm = FakeLLM()
-        verdict = matcher.evaluate(llm, "m1", CV, get(factory, 1))
+        verdict = asyncio.run(matcher.evaluate(llm, "m1", CV, get(factory, 1)))
         model, messages = llm.calls[0]
         assert model == "m1" and verdict.is_matching is True
         assert messages[0]["role"] == "system" and CV in messages[0]["content"]
@@ -150,7 +152,7 @@ class TestMatchPending:
     def test_a_dead_endpoint_stops_early(self, factory):
         add(factory, *range(1, 11))
         llm = FakeLLM(default=ConnectionError("down"))
-        result = matcher.match_pending(llm, "m", CV, factory, max_failures=3)
+        result = matcher.match_pending(llm, "m", CV, factory, max_failures=3, concurrency=1)
         assert result.aborted and result.failed == 3 and len(llm.calls) == 3
         assert result.remaining == 10
         assert "Stopped early" in result.summary()
@@ -160,8 +162,25 @@ class TestMatchPending:
         add(factory, 1, 2, 3, 4, 5)
         err = ConnectionError("x")
         llm = FakeLLM({"v1": err, "v2": err, "v4": err, "v5": err})  # v3 succeeds in the middle
-        result = matcher.match_pending(llm, "m", CV, factory, max_failures=3)
+        result = matcher.match_pending(llm, "m", CV, factory, max_failures=3, concurrency=1)
         assert not result.aborted and (result.evaluated, result.failed) == (1, 4)
+
+    def test_requests_run_concurrently_up_to_the_limit(self, factory):
+        add(factory, *range(1, 26))
+
+        class Counting(FakeLLM):
+            active = peak = 0
+
+            async def create(self, model, messages):
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+                await asyncio.sleep(0.01)
+                self.active -= 1
+                return await super().create(model, messages)
+
+        llm = Counting()
+        result = matcher.match_pending(llm, "m", CV, factory, limit=25, concurrency=10)
+        assert result.evaluated == 25 and llm.peak == 10
 
     def test_limit_bounds_one_run(self, factory):
         add(factory, 1, 2, 3)

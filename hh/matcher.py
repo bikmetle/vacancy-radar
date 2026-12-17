@@ -4,9 +4,10 @@
 
 Talks to any OpenAI-compatible endpoint: `OPENAI_KEY` + `AI_BASE_URL` (+ `OPENAI_MODEL`).
 The CV (CV.txt in the project root) is sent with every request, as the first part of the
-prompt. A vacancy the model could not judge (network error, unparsable answer) stays
+prompt. Requests run concurrently (`CONCURRENCY` at a time). A vacancy the model could not judge (network error, unparsable answer) stays
 unevaluated (`is_matching IS NULL`) and is retried on the next run.
 """
+import asyncio
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ DEFAULT_LIMIT = 100  # vacancies judged per run, so the first run over a big bac
 MAX_CONSECUTIVE_FAILURES = 5  # a dead endpoint / bad key should not be tried for every vacancy
 DESCRIPTION_LIMIT = 6000  # characters of the vacancy description sent to the model
 REQUEST_TIMEOUT = 90  # seconds
+CONCURRENCY = 10  # requests in flight at the same time
 
 SYSTEM_PROMPT = """\
 You screen job vacancies for one candidate. Decide whether the candidate should apply, \
@@ -102,13 +104,13 @@ def load_cv(path=None):
 
 
 def make_client():
-    """OpenAI client for `OPENAI_KEY` / `AI_BASE_URL` (the base URL is optional)."""
-    from openai import OpenAI
+    """Async OpenAI client for `OPENAI_KEY` / `AI_BASE_URL` (the base URL is optional)."""
+    from openai import AsyncOpenAI
 
     api_key = os.getenv("OPENAI_KEY") or os.getenv("OPENAI_API_KEY")
     if not api_key:
         raise MatchConfigError("OPENAI_KEY is not set in .env")
-    return OpenAI(
+    return AsyncOpenAI(
         api_key=api_key,
         base_url=os.getenv("AI_BASE_URL") or None,
         timeout=REQUEST_TIMEOUT,
@@ -173,9 +175,9 @@ def parse_verdict(text):
     return Verdict(flag, score, reason)
 
 
-def evaluate(client, model, cv, vacancy):
+async def evaluate(client, model, cv, vacancy):
     """Ask the model about one vacancy. Raises on API errors or an unusable answer."""
-    response = client.chat.completions.create(
+    response = await client.chat.completions.create(
         model=model,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT + cv},
@@ -185,18 +187,32 @@ def evaluate(client, model, cv, vacancy):
     return parse_verdict(response.choices[0].message.content or "")
 
 
-def match_pending(client, model, cv, session_factory=None, limit=DEFAULT_LIMIT,
-                  max_failures=MAX_CONSECUTIVE_FAILURES):
-    """Judge vacancies that have no verdict yet and store the verdicts. Returns a MatchResult."""
-    session_factory = session_factory or db.Session
+async def _match_pending(client, model, cv, session_factory, limit, max_failures, concurrency):
     result = MatchResult()
 
     with session_factory() as session:
         pending = db.pending_match(session, limit)
+        gate = asyncio.Semaphore(max(1, concurrency))
         in_a_row = 0
-        for vacancy in pending:
+
+        async def judge(vacancy):
+            nonlocal in_a_row
+            async with gate:
+                if result.aborted:  # the endpoint is dead: do not start new requests
+                    return
+                try:
+                    verdict = await evaluate(client, model, cv, vacancy)
+                except Exception as e:
+                    result.failed += 1
+                    in_a_row += 1
+                    result.last_error = f"{type(e).__name__}: {e}"[:300]
+                    log.error("could not check vacancy %s", vacancy.id, exc_info=True)
+                    if in_a_row >= max_failures:
+                        result.aborted = True
+                    return
+            # Back on the event loop thread with no await below, so the shared session is
+            # never used by two vacancies at once.
             try:
-                verdict = evaluate(client, model, cv, vacancy)
                 db.set_match(session, vacancy.id, verdict.is_matching,
                              reason=verdict.reason, score=verdict.score, model=model)
                 session.commit()
@@ -205,18 +221,28 @@ def match_pending(client, model, cv, session_factory=None, limit=DEFAULT_LIMIT,
                 result.failed += 1
                 in_a_row += 1
                 result.last_error = f"{type(e).__name__}: {e}"[:300]
-                log.exception("could not check vacancy %s", vacancy.id)
-                if in_a_row >= max_failures:
-                    result.aborted = True
-                    break
-                continue
+                log.exception("could not store the verdict for vacancy %s", vacancy.id)
+                return
             in_a_row = 0
             result.evaluated += 1
             result.matched += verdict.is_matching
+
+        await asyncio.gather(*(judge(v) for v in pending))
         result.remaining = len(db.pending_match(session))
 
     log.info(result.summary())
     return result
+
+
+def match_pending(client, model, cv, session_factory=None, limit=DEFAULT_LIMIT,
+                  max_failures=MAX_CONSECUTIVE_FAILURES, concurrency=CONCURRENCY):
+    """Judge vacancies that have no verdict yet and store the verdicts. Returns a MatchResult.
+
+    Blocking (runs its own event loop; the bot calls it from a worker thread). Up to
+    `concurrency` requests are in flight at once.
+    """
+    return asyncio.run(_match_pending(client, model, cv, session_factory or db.Session,
+                                      limit, max_failures, concurrency))
 
 
 def run_job(limit=None):
