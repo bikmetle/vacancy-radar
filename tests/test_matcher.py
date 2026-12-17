@@ -225,13 +225,32 @@ class TestRunJob:
         monkeypatch.setattr(db, "Session", factory)
         monkeypatch.setattr(db, "init_db", lambda bind=None: None)
 
-    def test_nothing_pending_needs_no_configuration(self, monkeypatch):
+    @pytest.fixture
+    def cv_file(self, tmp_path, monkeypatch):
+        path = tmp_path / "cv.txt"
+        path.write_text(CV, encoding="utf-8")
+        monkeypatch.setattr(matcher, "DEFAULT_CV_PATH", path)
+        return path
+
+    def test_nothing_pending_needs_no_api_key(self, cv_file, monkeypatch):
         monkeypatch.delenv("OPENAI_KEY", raising=False)
-        monkeypatch.setattr(matcher, "DEFAULT_CV_PATH", "/nonexistent/cv.txt")
         result = matcher.run_job()
         assert result.evaluated == 0 and result.failed == 0
 
-    def test_pending_without_a_key_is_a_clear_error(self, factory, monkeypatch):
+    def test_missing_cv_raises_even_when_nothing_is_pending(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(matcher, "DEFAULT_CV_PATH", tmp_path / "CV.txt")
+        with pytest.raises(MatchConfigError) as e:
+            matcher.run_job()
+        assert "CV.txt" in str(e.value) and "plain text" in str(e.value)
+
+    def test_empty_cv_raises(self, tmp_path, monkeypatch):
+        path = tmp_path / "CV.txt"
+        path.write_text("\n")
+        monkeypatch.setattr(matcher, "DEFAULT_CV_PATH", path)
+        with pytest.raises(MatchConfigError, match="empty"):
+            matcher.run_job()
+
+    def test_pending_without_a_key_is_a_clear_error(self, factory, cv_file, monkeypatch):
         add(factory, 1)
         monkeypatch.delenv("OPENAI_KEY", raising=False)
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)

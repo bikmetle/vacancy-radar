@@ -92,9 +92,12 @@ def load_cv(path=None):
     try:
         text = path.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
-        raise MatchConfigError(f"CV file not found: {path}") from None
+        raise MatchConfigError(
+            f"CV file not found: {path}. Create CV.txt in the project root with your CV as plain "
+            "text - vacancies are matched against it (or set CV_PATH in .env to another file)."
+        ) from None
     if not text:
-        raise MatchConfigError(f"CV file is empty: {path}")
+        raise MatchConfigError(f"CV file is empty: {path}. Put your CV in it as plain text.")
     return text
 
 
@@ -217,10 +220,15 @@ def match_pending(client, model, cv, session_factory=None, limit=DEFAULT_LIMIT,
 
 
 def run_job(limit=None):
-    """The job used by the bot. Needs nothing configured when there is nothing to check."""
+    """The job used by the bot.
+
+    The CV is loaded first, so a missing CV.txt is reported on the very first run instead of
+    only once there are vacancies to check. The API key is needed only when there is work.
+    """
+    cv = load_cv()
     db.init_db()
     with db.Session() as session:
         if not db.pending_match(session, 1):
             return MatchResult()
     limit = limit or int(os.getenv("HH_MATCH_LIMIT") or DEFAULT_LIMIT)
-    return match_pending(make_client(), os.getenv("OPENAI_MODEL") or DEFAULT_MODEL, load_cv(), limit=limit)
+    return match_pending(make_client(), os.getenv("OPENAI_MODEL") or DEFAULT_MODEL, cv, limit=limit)
