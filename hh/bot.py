@@ -1,0 +1,382 @@
+"""Telegram bot (aiogram 3): the admin's remote control for the hh.ru login.
+
+* Every POLL_INTERVAL seconds a scheduled task drains the Redis outbox and sends each queued
+  message to the admin. Messages that ask for a login code are remembered by Telegram message id.
+* When the admin *replies* to such a message with a code, the code is pushed to Redis, where
+  the blocked login process picks it up (see hh/bridge.py for the key layout).
+* `/check` starts a scan of hh.ru (hh/scan.py); a second scheduled task starts one every
+  SCAN_INTERVAL (12 h). The scan runs in a worker thread, so the bot keeps answering - which
+  is what lets the admin send a login code while the scan waits for it.
+* After every scan the new vacancies are checked against the CV by an LLM (hh/matcher.py) and
+  the ones that match are sent to the admin, then marked as sent in the database. Each message
+  also lists the company's contacts found on the internet (hh/contacts.py) and carries a short
+  cover letter in Russian and English written by the LLM (hh/matcher.py).
+
+Only messages from TG_ADMIN_ID are handled; everyone else is ignored.
+
+Run:  python -m hh bot        (needs TG_BOT_TOKEN, TG_ADMIN_ID, REDIS_URL in .env)
+"""
+import asyncio
+import json
+import logging
+import os
+import time
+
+import redis.asyncio as aioredis
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command
+from aiogram.types import Message
+
+from . import contacts as hhcontacts
+from . import db
+from . import matcher as hhmatcher
+from . import scan as hhscan
+from .bridge import CODE_MSG_TTL, CODE_RE, DEFAULT_REDIS_URL, Keys
+
+log = logging.getLogger(__name__)
+
+POLL_INTERVAL = 10  # seconds
+SCAN_INTERVAL = 12 * 60 * 60  # seconds between scheduled scans
+SCAN_MAX_SLEEP = 10 * 60  # re-check the schedule at least this often (a manual /check moves it)
+MATCH_SEND_LIMIT = 50  # matches sent per run; the rest stay unsent and go out next time
+MATCH_SEND_PAUSE = 1.0  # seconds between messages (Telegram throttles a chat to about 1/s)
+TELEGRAM_TEXT_LIMIT = 4096
+
+
+class ConfigError(Exception):
+    pass
+
+
+async def drain_outbox(bot, r, keys, admin_id):
+    """Send every queued message to the admin. Returns how many were sent."""
+    sent_count = 0
+    while raw := await r.rpop(keys.outbox):
+        item = json.loads(raw)
+        try:
+            sent = await bot.send_message(admin_id, item["text"])
+        except Exception:
+            log.exception("could not send a message to the admin; will retry")
+            await r.rpush(keys.outbox, raw)  # back to the front of the queue (we RPOP from the right)
+            break
+        if item.get("expects_code"):
+            await r.set(keys.code_msg(sent.message_id), "1", ex=CODE_MSG_TTL)
+        sent_count += 1
+    return sent_count
+
+
+async def poll_outbox(bot, r, keys, admin_id, interval=POLL_INTERVAL):
+    """The scheduled task: check Redis every `interval` seconds, forever."""
+    while True:
+        try:
+            await drain_outbox(bot, r, keys, admin_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("outbox poll failed")
+        await asyncio.sleep(interval)
+
+
+def _money(v):
+    if v.salary_from is None and v.salary_to is None:
+        return "salary not specified"
+    low, high = v.salary_from, v.salary_to
+    amount = f"{low:,} - {high:,}" if low and high and low != high else f"{(low or high):,}"
+    return " ".join(x for x in (amount.replace(",", " "), v.salary_currency, "gross" if v.salary_gross else None) if x)
+
+
+def format_contacts(contacts):
+    """The 'company contacts' block; '' when contact search is off (None)."""
+    if contacts is None:
+        return ""
+    lines = contacts.lines()
+    return "Company contacts:\n" + "\n".join(lines) if lines else "Company contacts: nothing found online"
+
+
+def format_cover_letter(letter):
+    """The 'cover letter' block from (russian, english); '' when there is none."""
+    if not letter:
+        return ""
+    ru, en = letter
+    return f"Сопроводительное письмо (RU):\n{ru}\n\nCover letter (EN):\n{en}"
+
+
+def format_match(v, contacts=None, letter=None):
+    """Telegram text (plain, no markup) for a vacancy that matches the CV.
+
+    `contacts` (hh.contacts.Contacts) adds what was found on the internet about the company;
+    `letter` is a (russian, english) cover letter. The letter goes last and is dropped
+    when the text would not fit into one Telegram message.
+    """
+    score = f"{v.match_score}/100" if v.match_score is not None else "match"
+    facts = [
+        v.title or f"Vacancy {v.id}",
+        " · ".join(x for x in (v.employer_name, v.area) if x),
+        " · ".join(x for x in (_money(v), ", ".join(v.work_formats or []).lower()) if x),
+        f"published {v.published_at:%Y-%m-%d}" if v.published_at else "",
+    ]
+    groups = ["\n".join(x for x in facts if x), f"{score}: {v.match_reason or ''}".strip(),
+              format_contacts(contacts), v.url]
+    text = "\n\n".join(g for g in groups if g)[:TELEGRAM_TEXT_LIMIT]
+    letter_text = format_cover_letter(letter)
+    if letter_text and len(text) + 2 + len(letter_text) <= TELEGRAM_TEXT_LIMIT:
+        text += "\n\n" + letter_text
+    return text
+
+
+async def send_matches(bot, admin_id, session_factory=None, limit=MATCH_SEND_LIMIT, pause=MATCH_SEND_PAUSE,
+                       letter_fn=None):
+    """Send matching vacancies the admin has not seen yet, and mark each as sent once Telegram took it.
+
+    `letter_fn(vacancy)` (blocking; run in a thread) returns a (russian, english) cover letter
+    for the message; without it, or when it fails, the vacancy is sent without a letter.
+
+    Returns how many were sent. After a failed send it stops: the rest stays unsent and is
+    picked up by the next run (which also covers matches that failed to send earlier).
+    """
+    factory = session_factory or db.Session
+
+    def load():
+        with factory() as session:
+            return db.unsent_matches(session, limit)
+
+    def compose(vacancy):
+        """Message text, with the company's contacts searched for on the internet (blocking)."""
+        try:
+            contacts = hhcontacts.contacts_for_vacancy(factory, vacancy.id)
+        except Exception:
+            log.exception("contact search failed for vacancy %s; sending without contacts", vacancy.id)
+            contacts = None
+        letter = None
+        if letter_fn is not None:
+            try:
+                letter = letter_fn(vacancy)
+            except Exception:
+                log.exception("cover letter failed for vacancy %s; sending without it", vacancy.id)
+        return format_match(vacancy, contacts, letter)
+
+    def mark(vacancy_id):
+        with factory() as session:
+            db.mark_sent(session, vacancy_id)
+            session.commit()
+
+    sent = 0
+    for vacancy in await asyncio.to_thread(load):
+        text = await asyncio.to_thread(compose, vacancy)
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception:
+            log.exception("could not send vacancy %s to the admin; will retry next run", vacancy.id)
+            break
+        await asyncio.to_thread(mark, vacancy.id)
+        sent += 1
+        if pause:
+            await asyncio.sleep(pause)
+    return sent
+
+
+def _match_job():
+    """Blocking: judge new vacancies; '' when there was nothing to do (no message needed)."""
+    result = hhmatcher.run_job()
+    return result.summary() if result.evaluated or result.failed else ""
+
+
+def scan_interval():
+    return float(os.getenv("HH_SCAN_INTERVAL_HOURS", "12")) * 3600
+
+
+class Scanner:
+    """Runs hh.ru scans one at a time and reports the outcome to the admin.
+
+    Each run is: scan -> report -> `match_fn` (blocking, run in a thread; returns a summary
+    or "") -> report -> `send_fn` (async; sends the matches). The last two are optional and
+    off unless given. The whole run counts as one scan: no second one starts meanwhile.
+    """
+
+    def __init__(self, bot, r, keys, admin_id, scan_fn=None, interval=SCAN_INTERVAL,
+                 match_fn=None, send_fn=None):
+        self.bot, self.r, self.keys, self.admin_id = bot, r, keys, admin_id
+        self.scan_fn = scan_fn or (lambda: hhscan.run_job().summary())  # blocking; run in a thread
+        self.match_fn, self.send_fn = match_fn, send_fn
+        self.interval = interval
+        self._busy = False
+        self._tasks = set()  # strong references, so running scans are not garbage collected
+
+    @property
+    def running(self):
+        return self._busy
+
+    def spawn(self, label):
+        """Start a scan in the background. Returns False if one is already running."""
+        if self._busy:
+            return False
+        self._busy = True  # set before any await, so a second /check cannot slip in
+        task = asyncio.create_task(self._run(label))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return True
+
+    async def run(self, label="Scan"):
+        """Run one scan, wait for it, and report. Does nothing if one is already running."""
+        if self._busy:
+            return
+        self._busy = True
+        await self._run(label)
+
+    async def _run(self, label):
+        try:
+            try:
+                text = f"{label}: " + await asyncio.to_thread(self.scan_fn)
+            except Exception as e:
+                log.exception("scan failed")
+                text = f"{label} failed: {e}"
+            # Recorded even after a failure (a broken scan must not be retried every few
+            # minutes), and before `_busy` is cleared so the scheduler cannot see a stale time.
+            try:
+                await self.r.set(self.keys.last_scan, str(time.time()))
+            except Exception:
+                log.exception("could not record the scan time")
+            await self._tell(text)
+            await self._match_and_send()
+        finally:
+            self._busy = False
+
+    async def _match_and_send(self):
+        # Runs after a failed scan too: vacancies stored earlier may still be waiting.
+        if self.match_fn is not None:
+            try:
+                summary = await asyncio.to_thread(self.match_fn)
+                if summary:
+                    await self._tell(f"CV matching: {summary}")
+            except Exception as e:
+                log.exception("CV matching failed")
+                await self._tell(f"CV matching failed: {e}")
+        if self.send_fn is not None:
+            try:
+                await self.send_fn()
+            except Exception:
+                log.exception("could not send the matching vacancies")
+
+    async def _tell(self, text):
+        try:
+            await self.bot.send_message(self.admin_id, text)
+        except Exception:
+            log.exception("could not report to the admin")
+
+    async def seconds_until_due(self):
+        last = await self.r.get(self.keys.last_scan)
+        if last is None:
+            return 0.0  # never ran: scan right away
+        return max(0.0, float(last) + self.interval - time.time())
+
+
+async def scheduled_scans(scanner, max_sleep=SCAN_MAX_SLEEP, error_delay=60):
+    """The second scheduled task: start a scan whenever `scanner.interval` has passed."""
+    while True:
+        try:
+            if scanner.running:
+                await asyncio.sleep(1)
+                continue
+            due = await scanner.seconds_until_due()
+            if due <= 0:
+                await scanner.run("Scheduled scan")
+            else:
+                await asyncio.sleep(min(due, max_sleep))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("scan scheduler failed")
+            await asyncio.sleep(error_delay)
+
+
+def build_router(r, keys, admin_id, scanner=None):
+    router = Router()
+    router.message.filter(F.from_user.id == admin_id)
+
+    @router.message(Command("check"))
+    async def on_check(message: Message):
+        if scanner is None:
+            await message.reply("Scanning is not configured.")
+        elif scanner.spawn("Scan"):
+            await message.reply(
+                "Scan started. I'll report when it is done, then check the new vacancies against "
+                "your CV and send the ones that match (and ask for a login code if needed)."
+            )
+        else:
+            await message.reply("A scan is already running.")
+
+    @router.message(F.reply_to_message, F.text)
+    async def on_reply(message: Message):
+        if not await r.exists(keys.code_msg(message.reply_to_message.message_id)):
+            await message.reply("That message is not a code request. Reply to the latest one.")
+            return
+        code = message.text.strip()
+        if not CODE_RE.match(code):
+            await message.reply("A code is 4-8 digits. Reply to the request again with just the code.")
+            return
+        if not await r.exists(keys.waiting):
+            await message.reply("No login is waiting for a code right now.")
+            return
+        await r.rpush(keys.codes, code)
+        await message.reply("Code received, trying to log in...")
+
+    @router.message()
+    async def on_other(message: Message):
+        await message.reply("Send /check to scan hh.ru. To enter a login code, reply to the message that asks for it.")
+
+    return router
+
+
+def read_config():
+    token = os.getenv("TG_BOT_TOKEN", "").strip()
+    admin = os.getenv("TG_ADMIN_ID", "").strip()
+    if not token:
+        raise ConfigError("TG_BOT_TOKEN is not set in .env")
+    if not admin.lstrip("-").isdigit():
+        raise ConfigError("TG_ADMIN_ID is not set in .env (your numeric Telegram user id)")
+    return token, int(admin), os.getenv("REDIS_URL") or DEFAULT_REDIS_URL
+
+
+async def run():
+    token, admin_id, redis_url = read_config()
+    r = aioredis.from_url(redis_url, decode_responses=True)
+    keys = Keys()
+    bot = Bot(token)
+    scanner = Scanner(
+        bot, r, keys, admin_id, interval=scan_interval(),
+        match_fn=_match_job,
+        send_fn=lambda: send_matches(bot, admin_id, letter_fn=hhmatcher.cover_letter_for),
+    )
+    dp = Dispatcher()
+    dp.include_router(build_router(r, keys, admin_id, scanner))
+
+    background = []
+
+    @dp.startup()
+    async def start_tasks():
+        background.append(asyncio.create_task(poll_outbox(bot, r, keys, admin_id)))
+        background.append(asyncio.create_task(scheduled_scans(scanner)))
+        log.info(
+            "bot started; polling Redis every %ss, scanning hh.ru every %.0fh",
+            POLL_INTERVAL, scanner.interval / 3600,
+        )
+
+    @dp.shutdown()
+    async def stop_tasks():
+        for task in background:
+            task.cancel()
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await r.aclose()
+        await bot.session.close()
+
+
+def main():
+    from dotenv import load_dotenv
+
+    from .auth import PROJECT_ROOT
+
+    load_dotenv(PROJECT_ROOT / ".env")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    asyncio.run(run())
