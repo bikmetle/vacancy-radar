@@ -112,6 +112,27 @@ class TestEvaluate:
         assert messages[1]["role"] == "user" and "Title: v1" in messages[1]["content"]
 
 
+class TestCoverLetter:
+    LETTER = json.dumps({"ru": "Здравствуйте! Я Python-разработчик.", "en": "Hello! I am a Python developer."})
+
+    def test_parse(self):
+        assert matcher.parse_cover_letter(f"```json\n{self.LETTER}\n```") == (
+            "Здравствуйте! Я Python-разработчик.", "Hello! I am a Python developer.")
+
+    @pytest.mark.parametrize("text", ["no json", "{bad", '{"ru": "только русский"}', '{"ru": "", "en": "x"}'])
+    def test_unusable_answers_raise(self, text):
+        with pytest.raises(ValueError):
+            matcher.parse_cover_letter(text)
+
+    def test_cv_and_vacancy_are_sent_and_both_languages_come_back(self, factory):
+        add(factory, 1)
+        llm = FakeLLM(default=self.LETTER)
+        ru, en = asyncio.run(matcher.write_cover_letter(llm, "m1", CV, get(factory, 1)))
+        model, messages = llm.calls[0]
+        assert model == "m1" and ru.startswith("Здравствуйте") and en.startswith("Hello")
+        assert CV in messages[0]["content"] and "Title: v1" in messages[1]["content"]
+
+
 class TestMatchPending:
     def test_stores_verdicts(self, factory):
         add(factory, 1, 2)

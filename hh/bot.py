@@ -8,7 +8,9 @@
   SCAN_INTERVAL (12 h). The scan runs in a worker thread, so the bot keeps answering - which
   is what lets the admin send a login code while the scan waits for it.
 * After every scan the new vacancies are checked against the CV by an LLM (hh/matcher.py) and
-  the ones that match are sent to the admin, then marked as sent in the database.
+  the ones that match are sent to the admin, then marked as sent in the database. Each message
+  also lists the company's contacts found on the internet (hh/contacts.py) and carries a short
+  cover letter in Russian and English written by the LLM (hh/matcher.py).
 
 Only messages from TG_ADMIN_ID are handled; everyone else is ignored.
 
@@ -25,6 +27,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command
 from aiogram.types import Message
 
+from . import contacts as hhcontacts
 from . import db
 from . import matcher as hhmatcher
 from . import scan as hhscan
@@ -81,8 +84,29 @@ def _money(v):
     return " ".join(x for x in (amount.replace(",", " "), v.salary_currency, "gross" if v.salary_gross else None) if x)
 
 
-def format_match(v):
-    """Telegram text (plain, no markup) for a vacancy that matches the CV."""
+def format_contacts(contacts):
+    """The 'company contacts' block; '' when contact search is off (None)."""
+    if contacts is None:
+        return ""
+    lines = contacts.lines()
+    return "Company contacts:\n" + "\n".join(lines) if lines else "Company contacts: nothing found online"
+
+
+def format_cover_letter(letter):
+    """The 'cover letter' block from (russian, english); '' when there is none."""
+    if not letter:
+        return ""
+    ru, en = letter
+    return f"Сопроводительное письмо (RU):\n{ru}\n\nCover letter (EN):\n{en}"
+
+
+def format_match(v, contacts=None, letter=None):
+    """Telegram text (plain, no markup) for a vacancy that matches the CV.
+
+    `contacts` (hh.contacts.Contacts) adds what was found on the internet about the company;
+    `letter` is a (russian, english) cover letter. The letter goes last and is dropped
+    when the text would not fit into one Telegram message.
+    """
     score = f"{v.match_score}/100" if v.match_score is not None else "match"
     facts = [
         v.title or f"Vacancy {v.id}",
@@ -90,12 +114,21 @@ def format_match(v):
         " · ".join(x for x in (_money(v), ", ".join(v.work_formats or []).lower()) if x),
         f"published {v.published_at:%Y-%m-%d}" if v.published_at else "",
     ]
-    groups = ["\n".join(x for x in facts if x), f"{score}: {v.match_reason or ''}".strip(), v.url]
-    return "\n\n".join(groups)[:TELEGRAM_TEXT_LIMIT]
+    groups = ["\n".join(x for x in facts if x), f"{score}: {v.match_reason or ''}".strip(),
+              format_contacts(contacts), v.url]
+    text = "\n\n".join(g for g in groups if g)[:TELEGRAM_TEXT_LIMIT]
+    letter_text = format_cover_letter(letter)
+    if letter_text and len(text) + 2 + len(letter_text) <= TELEGRAM_TEXT_LIMIT:
+        text += "\n\n" + letter_text
+    return text
 
 
-async def send_matches(bot, admin_id, session_factory=None, limit=MATCH_SEND_LIMIT, pause=MATCH_SEND_PAUSE):
+async def send_matches(bot, admin_id, session_factory=None, limit=MATCH_SEND_LIMIT, pause=MATCH_SEND_PAUSE,
+                       letter_fn=None):
     """Send matching vacancies the admin has not seen yet, and mark each as sent once Telegram took it.
+
+    `letter_fn(vacancy)` (blocking; run in a thread) returns a (russian, english) cover letter
+    for the message; without it, or when it fails, the vacancy is sent without a letter.
 
     Returns how many were sent. After a failed send it stops: the rest stays unsent and is
     picked up by the next run (which also covers matches that failed to send earlier).
@@ -104,7 +137,22 @@ async def send_matches(bot, admin_id, session_factory=None, limit=MATCH_SEND_LIM
 
     def load():
         with factory() as session:
-            return [(v.id, format_match(v)) for v in db.unsent_matches(session, limit)]
+            return db.unsent_matches(session, limit)
+
+    def compose(vacancy):
+        """Message text, with the company's contacts searched for on the internet (blocking)."""
+        try:
+            contacts = hhcontacts.contacts_for_vacancy(factory, vacancy.id)
+        except Exception:
+            log.exception("contact search failed for vacancy %s; sending without contacts", vacancy.id)
+            contacts = None
+        letter = None
+        if letter_fn is not None:
+            try:
+                letter = letter_fn(vacancy)
+            except Exception:
+                log.exception("cover letter failed for vacancy %s; sending without it", vacancy.id)
+        return format_match(vacancy, contacts, letter)
 
     def mark(vacancy_id):
         with factory() as session:
@@ -112,13 +160,14 @@ async def send_matches(bot, admin_id, session_factory=None, limit=MATCH_SEND_LIM
             session.commit()
 
     sent = 0
-    for vacancy_id, text in await asyncio.to_thread(load):
+    for vacancy in await asyncio.to_thread(load):
+        text = await asyncio.to_thread(compose, vacancy)
         try:
             await bot.send_message(admin_id, text)
         except Exception:
-            log.exception("could not send vacancy %s to the admin; will retry next run", vacancy_id)
+            log.exception("could not send vacancy %s to the admin; will retry next run", vacancy.id)
             break
-        await asyncio.to_thread(mark, vacancy_id)
+        await asyncio.to_thread(mark, vacancy.id)
         sent += 1
         if pause:
             await asyncio.sleep(pause)
@@ -294,7 +343,8 @@ async def run():
     bot = Bot(token)
     scanner = Scanner(
         bot, r, keys, admin_id, interval=scan_interval(),
-        match_fn=_match_job, send_fn=lambda: send_matches(bot, admin_id),
+        match_fn=_match_job,
+        send_fn=lambda: send_matches(bot, admin_id, letter_fn=hhmatcher.cover_letter_for),
     )
     dp = Dispatcher()
     dp.include_router(build_router(r, keys, admin_id, scanner))

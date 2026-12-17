@@ -441,6 +441,15 @@ class TestFormatMatch:
         assert "None" not in text and "\n\n\n" not in text
         assert "salary not specified" in text
 
+    def test_letter_that_does_not_fit_is_dropped_whole(self):
+        factory = _match_factory()
+        _add_match(factory, 7)
+        with factory() as s:
+            v = s.get(hhbot.db.Vacancy, 7)
+            assert "Cover letter" in hhbot.format_match(v, letter=("ру", "en"))
+            text = hhbot.format_match(v, letter=("ру", "x" * hhbot.TELEGRAM_TEXT_LIMIT))
+        assert "Cover letter" not in text and text.endswith(v.url)
+
     def test_is_cut_to_the_telegram_limit(self):
         factory = _match_factory()
         _add_match(factory, 7, title="T" * 5000)
@@ -492,6 +501,61 @@ class TestSendMatches:
         run(hhbot.send_matches(bot, ADMIN, factory, pause=0))
         run(hhbot.send_matches(bot, ADMIN, factory, pause=0))
         assert len(bot.sent) == 1
+
+    def test_message_carries_the_company_contacts(self, monkeypatch):
+        from hh import contacts
+
+        monkeypatch.setattr(hhbot.hhcontacts, "contacts_for_vacancy",
+                            lambda factory, vid: contacts.Contacts(website="https://acme.example/", emails=["hr@acme.example"]))
+        factory = _match_factory()
+        _add_match(factory, 1)
+        bot = FakeBot()
+        run(hhbot.send_matches(bot, ADMIN, factory, pause=0))
+        assert "Company contacts:\nsite: https://acme.example/\nemail: hr@acme.example" in bot.sent[0][1]
+
+    def test_a_failed_contact_search_does_not_block_the_vacancy(self, monkeypatch):
+        def boom(factory, vid):
+            raise RuntimeError("search is down")
+
+        monkeypatch.setattr(hhbot.hhcontacts, "contacts_for_vacancy", boom)
+        factory = _match_factory()
+        _add_match(factory, 1)
+        bot = FakeBot()
+        assert run(hhbot.send_matches(bot, ADMIN, factory, pause=0)) == 1
+        assert "Company contacts" not in bot.sent[0][1]
+
+    def test_message_carries_the_cover_letter_in_both_languages(self):
+        factory = _match_factory()
+        _add_match(factory, 1)
+        bot = FakeBot()
+        seen = []
+
+        def letter_fn(vacancy):
+            seen.append(vacancy.id)
+            return "Здравствуйте!", "Hello!"
+
+        run(hhbot.send_matches(bot, ADMIN, factory, pause=0, letter_fn=letter_fn))
+        text = bot.sent[0][1]
+        assert seen == [1]
+        assert text.endswith("Сопроводительное письмо (RU):\nЗдравствуйте!\n\nCover letter (EN):\nHello!")
+        assert text.index("https://hh.ru/vacancy/1") < text.index("Сопроводительное")
+
+    def test_a_failed_cover_letter_does_not_block_the_vacancy(self):
+        def boom(vacancy):
+            raise RuntimeError("model is down")
+
+        factory = _match_factory()
+        _add_match(factory, 1)
+        bot = FakeBot()
+        assert run(hhbot.send_matches(bot, ADMIN, factory, pause=0, letter_fn=boom)) == 1
+        assert "Cover letter" not in bot.sent[0][1]
+
+    def test_no_cover_letter_without_letter_fn(self):
+        factory = _match_factory()
+        _add_match(factory, 1)
+        bot = FakeBot()
+        run(hhbot.send_matches(bot, ADMIN, factory, pause=0))
+        assert "Cover letter" not in bot.sent[0][1]
 
     def test_limit_per_run(self):
         factory = _match_factory()

@@ -47,6 +47,19 @@ Answer with one JSON object and nothing else:
 === CV ===
 """
 
+COVER_LETTER_PROMPT = """\
+You write a short cover letter for the candidate below, for the vacancy you are given. \
+Write in the first person, 3-5 sentences, friendly and professional: why the candidate fits \
+this vacancy, naming the most relevant real experience and skills from the CV. Use only facts \
+from the CV and the vacancy - never invent employers, numbers or skills. No placeholders, no \
+subject line, no signature.
+
+Answer with one JSON object and nothing else, the same letter in two languages:
+{"ru": "the letter in Russian", "en": "the letter in English"}
+
+=== CV ===
+"""
+
 
 class MatchConfigError(Exception):
     """Something needed for matching is missing (CV file, API key, ...)."""
@@ -185,6 +198,44 @@ async def evaluate(client, model, cv, vacancy):
         ],
     )
     return parse_verdict(response.choices[0].message.content or "")
+
+
+def parse_cover_letter(text):
+    """(russian, english) from the model's answer; ValueError if either part is missing."""
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError(f"no JSON object in the answer: {text[:200]!r}")
+    try:
+        data = json.loads(text[start:end + 1])
+    except ValueError as e:
+        raise ValueError(f"answer is not valid JSON: {text[:200]!r}") from e
+    ru, en = (str(data.get(k) or "").strip() for k in ("ru", "en"))
+    if not ru or not en:
+        raise ValueError(f"'ru' or 'en' is missing in the answer: {text[:200]!r}")
+    return ru, en
+
+
+async def write_cover_letter(client, model, cv, vacancy):
+    """Short cover letter for one vacancy, as (russian, english). Raises on API errors."""
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": COVER_LETTER_PROMPT + cv},
+            {"role": "user", "content": describe_vacancy(vacancy)},
+        ],
+    )
+    return parse_cover_letter(response.choices[0].message.content or "")
+
+
+def cover_letter_for(vacancy):
+    """Blocking: the cover letter for `vacancy`, configured from .env like run_job()."""
+    cv = load_cv()
+    model = os.getenv("OPENAI_MODEL") or DEFAULT_MODEL
+
+    async def go():
+        return await write_cover_letter(make_client(), model, cv, vacancy)
+
+    return asyncio.run(go())
 
 
 async def _match_pending(client, model, cv, session_factory, limit, max_failures, concurrency):

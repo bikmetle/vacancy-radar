@@ -116,6 +116,16 @@ class Vacancy(Base):
         return f"<Vacancy {self.id} {self.title!r} match={self.is_matching} sent={self.sent_to_tg}>"
 
 
+class CompanyContacts(Base):
+    """Contacts found on the internet for an employer (see hh/contacts.py); `data` None = found nothing."""
+    __tablename__ = "company_contacts"
+
+    key: Mapped[str] = mapped_column(String, primary_key=True)  # "hh:<employer id>" or "name:<name>"
+    name: Mapped[str | None] = mapped_column(String)
+    data: Mapped[dict | None] = mapped_column(JSON)
+    searched_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 # Columns a re-scrape may overwrite. Everything else (match/tg/applied state, first_seen_at,
 # search_query) belongs to the pipeline and is left alone.
 SCRAPED_FIELDS = (
@@ -194,6 +204,17 @@ def set_match(session, vacancy_id, is_matching, reason=None, score=None, model=N
     return vacancy
 
 
+def save_company_contacts(session, key, name, data):
+    """Remember what the contact search found (`data` None = nothing) and when."""
+    row = session.get(CompanyContacts, key)
+    if row is None:
+        row = CompanyContacts(key=key)
+        session.add(row)
+    row.name, row.data, row.searched_at = name, data, utcnow()
+    session.flush()
+    return row
+
+
 def mark_sent(session, vacancy_id):
     """Mark a vacancy as sent to Telegram (i.e. seen)."""
     vacancy = session.get(Vacancy, int(vacancy_id))
@@ -219,6 +240,10 @@ def mark_applied(session, vacancy_id, cover_letter=None):
 # ---------------------------------------------------------------------------
 # Reads
 # ---------------------------------------------------------------------------
+
+def get_company_contacts(session, key):
+    return session.get(CompanyContacts, key)
+
 
 def known_ids(session):
     """Ids already in the database, to skip re-fetching their pages."""
