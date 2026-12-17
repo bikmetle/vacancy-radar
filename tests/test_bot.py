@@ -388,3 +388,205 @@ class TestScheduledScans:
 
         run(go())
         assert len(calls) > 1
+
+
+# --- CV matches: formatting, sending, and the scan -> match -> send run ---------------
+
+def _match_factory():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from hh import db
+
+    # One shared in-memory connection: send_matches reads the DB from a worker thread.
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    db.init_db(engine)
+    return sessionmaker(engine, expire_on_commit=False)
+
+
+def _add_match(factory, vacancy_id, matching=True, sent=False, **over):
+    from hh import db
+
+    data = {"id": vacancy_id, "url": f"https://hh.ru/vacancy/{vacancy_id}", "title": f"Job {vacancy_id}",
+            "employer_name": "Acme", "area": "Moscow", "work_formats": ["REMOTE"],
+            "salary_from": 200000, "salary_to": 300000, "salary_currency": "RUR",
+            "published_at": datetime.datetime(2026, 12, 17, 4, 0)}
+    with factory() as s:
+        db.upsert_vacancy(s, {**data, **over}, search_query="q")
+        db.set_match(s, vacancy_id, matching, reason="Python and remote fit", score=88, model="m")
+        if sent:
+            db.mark_sent(s, vacancy_id)
+        s.commit()
+
+
+class TestFormatMatch:
+    def test_has_title_company_salary_reason_and_link(self):
+        factory = _match_factory()
+        _add_match(factory, 7)
+        with factory() as s:
+            text = hhbot.format_match(s.get(hhbot.db.Vacancy, 7))
+        assert text.splitlines()[0] == "Job 7"
+        for part in ("Acme · Moscow", "200 000 - 300 000 RUR", "remote", "published 2026-12-17",
+                     "88/100: Python and remote fit", "https://hh.ru/vacancy/7"):
+            assert part in text
+        assert text.endswith("https://hh.ru/vacancy/7")
+
+    def test_missing_fields_leave_no_gaps(self):
+        factory = _match_factory()
+        _add_match(factory, 7, employer_name=None, area=None, work_formats=None, salary_from=None,
+                   salary_to=None, published_at=None)
+        with factory() as s:
+            text = hhbot.format_match(s.get(hhbot.db.Vacancy, 7))
+        assert "None" not in text and "\n\n\n" not in text
+        assert "salary not specified" in text
+
+    def test_is_cut_to_the_telegram_limit(self):
+        factory = _match_factory()
+        _add_match(factory, 7, title="T" * 5000)
+        with factory() as s:
+            assert len(hhbot.format_match(s.get(hhbot.db.Vacancy, 7))) <= hhbot.TELEGRAM_TEXT_LIMIT
+
+
+class TestSendMatches:
+    def test_sends_unsent_matches_and_marks_them(self):
+        factory = _match_factory()
+        _add_match(factory, 1)
+        _add_match(factory, 2)
+        bot = FakeBot()
+        assert run(hhbot.send_matches(bot, ADMIN, factory, pause=0)) == 2
+        assert sorted(t.splitlines()[0] for _, t in bot.sent) == ["Job 1", "Job 2"]
+        with factory() as s:
+            assert all(v.sent_to_tg and v.sent_to_tg_at for v in s.query(hhbot.db.Vacancy))
+
+    def test_not_matching_and_already_sent_are_skipped(self):
+        factory = _match_factory()
+        _add_match(factory, 1, matching=False)
+        _add_match(factory, 2, sent=True)
+        bot = FakeBot()
+        assert run(hhbot.send_matches(bot, ADMIN, factory, pause=0)) == 0
+        assert bot.sent == []
+
+    def test_not_judged_yet_is_skipped(self):
+        factory = _match_factory()
+        with factory() as s:
+            hhbot.db.upsert_vacancy(s, {"id": 1, "url": "u", "title": "x"})
+            s.commit()
+        bot = FakeBot()
+        assert run(hhbot.send_matches(bot, ADMIN, factory, pause=0)) == 0
+
+    def test_failed_send_leaves_it_unsent_for_next_time(self):
+        factory = _match_factory()
+        _add_match(factory, 1)
+        _add_match(factory, 2)
+        bot = FakeBot(fail_first=True)
+        assert run(hhbot.send_matches(bot, ADMIN, factory, pause=0)) == 0
+        with factory() as s:
+            assert not any(v.sent_to_tg for v in s.query(hhbot.db.Vacancy))
+        assert run(hhbot.send_matches(bot, ADMIN, factory, pause=0)) == 2  # the retry delivers both
+
+    def test_a_vacancy_is_never_sent_twice(self):
+        factory = _match_factory()
+        _add_match(factory, 1)
+        bot = FakeBot()
+        run(hhbot.send_matches(bot, ADMIN, factory, pause=0))
+        run(hhbot.send_matches(bot, ADMIN, factory, pause=0))
+        assert len(bot.sent) == 1
+
+    def test_limit_per_run(self):
+        factory = _match_factory()
+        for i in (1, 2, 3):
+            _add_match(factory, i)
+        bot = FakeBot()
+        assert run(hhbot.send_matches(bot, ADMIN, factory, limit=2, pause=0)) == 2
+        assert run(hhbot.send_matches(bot, ADMIN, factory, limit=2, pause=0)) == 1
+
+
+class TestScannerWithMatching:
+    def make(self, async_redis, keys, **kw):
+        bot = RecordingBot()
+        kw.setdefault("scan_fn", lambda: "2 new")
+        return hhbot.Scanner(bot, async_redis, keys, ADMIN, **kw), bot
+
+    def test_scan_then_matching_then_sending_in_order(self, async_redis, keys):
+        order = []
+
+        async def send():
+            order.append("send")
+
+        scanner, bot = self.make(
+            async_redis, keys,
+            scan_fn=lambda: order.append("scan") or "2 new",
+            match_fn=lambda: order.append("match") or "checked 2: 1 match",
+            send_fn=send,
+        )
+        run(scanner.run("Scan"))
+        assert order == ["scan", "match", "send"]
+        assert [t for _, t in bot.sent] == ["Scan: 2 new", "CV matching: checked 2: 1 match"]
+        assert scanner.running is False
+
+    def test_no_message_when_matching_had_nothing_to_do(self, async_redis, keys):
+        scanner, bot = self.make(async_redis, keys, match_fn=lambda: "")
+        run(scanner.run("Scan"))
+        assert [t for _, t in bot.sent] == ["Scan: 2 new"]
+
+    def test_matching_failure_is_reported_and_matches_are_still_sent(self, async_redis, keys):
+        sent = []
+
+        def boom():
+            raise RuntimeError("OPENAI_KEY is not set in .env")
+
+        async def send():
+            sent.append(1)
+
+        scanner, bot = self.make(async_redis, keys, match_fn=boom, send_fn=send)
+        run(scanner.run("Scan"))
+        assert bot.sent[1][1] == "CV matching failed: OPENAI_KEY is not set in .env"
+        assert sent == [1] and scanner.running is False
+
+    def test_matching_still_runs_after_a_failed_scan(self, async_redis, keys):
+        def boom():
+            raise RuntimeError("login failed")
+
+        calls = []
+        scanner, bot = self.make(async_redis, keys, scan_fn=boom, match_fn=lambda: calls.append(1) or "")
+        run(scanner.run("Scan"))
+        assert calls == [1] and bot.sent[0][1] == "Scan failed: login failed"
+
+    def test_send_failure_does_not_leave_the_scanner_busy(self, async_redis, keys):
+        async def send():
+            raise RuntimeError("db locked")
+
+        scanner, _ = self.make(async_redis, keys, send_fn=send)
+        run(scanner.run("Scan"))
+        assert scanner.running is False
+
+    def test_no_second_scan_while_matching_runs(self, async_redis, keys):
+        import threading
+
+        gate = threading.Event()
+        scanner, _ = self.make(async_redis, keys, match_fn=lambda: gate.wait(5) and "done")
+
+        async def go():
+            assert scanner.spawn("Scan") is True
+            for _ in range(50):  # let the scan finish and matching start
+                await asyncio.sleep(0.01)
+            assert scanner.running and scanner.spawn("Scan") is False
+            gate.set()
+            while scanner.running:
+                await asyncio.sleep(0.01)
+
+        run(go())
+
+    def test_last_scan_is_recorded_before_matching(self, async_redis, keys):
+        seen = []
+        scanner, _ = self.make(async_redis, keys, match_fn=lambda: "")
+        orig = scanner._match_and_send
+
+        async def spy():
+            seen.append(await async_redis.get(keys.last_scan))
+            await orig()
+
+        scanner._match_and_send = spy
+        run(scanner.run("Scan"))
+        assert seen[0] is not None

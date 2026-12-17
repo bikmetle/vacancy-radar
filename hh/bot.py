@@ -7,6 +7,8 @@
 * `/check` starts a scan of hh.ru (hh/scan.py); a second scheduled task starts one every
   SCAN_INTERVAL (12 h). The scan runs in a worker thread, so the bot keeps answering - which
   is what lets the admin send a login code while the scan waits for it.
+* After every scan the new vacancies are checked against the CV by an LLM (hh/matcher.py) and
+  the ones that match are sent to the admin, then marked as sent in the database.
 
 Only messages from TG_ADMIN_ID are handled; everyone else is ignored.
 
@@ -23,6 +25,8 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command
 from aiogram.types import Message
 
+from . import db
+from . import matcher as hhmatcher
 from . import scan as hhscan
 from .bridge import CODE_MSG_TTL, CODE_RE, DEFAULT_REDIS_URL, Keys
 
@@ -31,6 +35,9 @@ log = logging.getLogger(__name__)
 POLL_INTERVAL = 10  # seconds
 SCAN_INTERVAL = 12 * 60 * 60  # seconds between scheduled scans
 SCAN_MAX_SLEEP = 10 * 60  # re-check the schedule at least this often (a manual /check moves it)
+MATCH_SEND_LIMIT = 50  # matches sent per run; the rest stay unsent and go out next time
+MATCH_SEND_PAUSE = 1.0  # seconds between messages (Telegram throttles a chat to about 1/s)
+TELEGRAM_TEXT_LIMIT = 4096
 
 
 class ConfigError(Exception):
@@ -66,16 +73,81 @@ async def poll_outbox(bot, r, keys, admin_id, interval=POLL_INTERVAL):
         await asyncio.sleep(interval)
 
 
+def _money(v):
+    if v.salary_from is None and v.salary_to is None:
+        return "salary not specified"
+    low, high = v.salary_from, v.salary_to
+    amount = f"{low:,} - {high:,}" if low and high and low != high else f"{(low or high):,}"
+    return " ".join(x for x in (amount.replace(",", " "), v.salary_currency, "gross" if v.salary_gross else None) if x)
+
+
+def format_match(v):
+    """Telegram text (plain, no markup) for a vacancy that matches the CV."""
+    score = f"{v.match_score}/100" if v.match_score is not None else "match"
+    facts = [
+        v.title or f"Vacancy {v.id}",
+        " · ".join(x for x in (v.employer_name, v.area) if x),
+        " · ".join(x for x in (_money(v), ", ".join(v.work_formats or []).lower()) if x),
+        f"published {v.published_at:%Y-%m-%d}" if v.published_at else "",
+    ]
+    groups = ["\n".join(x for x in facts if x), f"{score}: {v.match_reason or ''}".strip(), v.url]
+    return "\n\n".join(groups)[:TELEGRAM_TEXT_LIMIT]
+
+
+async def send_matches(bot, admin_id, session_factory=None, limit=MATCH_SEND_LIMIT, pause=MATCH_SEND_PAUSE):
+    """Send matching vacancies the admin has not seen yet, and mark each as sent once Telegram took it.
+
+    Returns how many were sent. After a failed send it stops: the rest stays unsent and is
+    picked up by the next run (which also covers matches that failed to send earlier).
+    """
+    factory = session_factory or db.Session
+
+    def load():
+        with factory() as session:
+            return [(v.id, format_match(v)) for v in db.unsent_matches(session, limit)]
+
+    def mark(vacancy_id):
+        with factory() as session:
+            db.mark_sent(session, vacancy_id)
+            session.commit()
+
+    sent = 0
+    for vacancy_id, text in await asyncio.to_thread(load):
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception:
+            log.exception("could not send vacancy %s to the admin; will retry next run", vacancy_id)
+            break
+        await asyncio.to_thread(mark, vacancy_id)
+        sent += 1
+        if pause:
+            await asyncio.sleep(pause)
+    return sent
+
+
+def _match_job():
+    """Blocking: judge new vacancies; '' when there was nothing to do (no message needed)."""
+    result = hhmatcher.run_job()
+    return result.summary() if result.evaluated or result.failed else ""
+
+
 def scan_interval():
     return float(os.getenv("HH_SCAN_INTERVAL_HOURS", "12")) * 3600
 
 
 class Scanner:
-    """Runs hh.ru scans one at a time and reports the outcome to the admin."""
+    """Runs hh.ru scans one at a time and reports the outcome to the admin.
 
-    def __init__(self, bot, r, keys, admin_id, scan_fn=None, interval=SCAN_INTERVAL):
+    Each run is: scan -> report -> `match_fn` (blocking, run in a thread; returns a summary
+    or "") -> report -> `send_fn` (async; sends the matches). The last two are optional and
+    off unless given. The whole run counts as one scan: no second one starts meanwhile.
+    """
+
+    def __init__(self, bot, r, keys, admin_id, scan_fn=None, interval=SCAN_INTERVAL,
+                 match_fn=None, send_fn=None):
         self.bot, self.r, self.keys, self.admin_id = bot, r, keys, admin_id
         self.scan_fn = scan_fn or (lambda: hhscan.run_job().summary())  # blocking; run in a thread
+        self.match_fn, self.send_fn = match_fn, send_fn
         self.interval = interval
         self._busy = False
         self._tasks = set()  # strong references, so running scans are not garbage collected
@@ -103,22 +175,43 @@ class Scanner:
 
     async def _run(self, label):
         try:
-            text = f"{label}: " + await asyncio.to_thread(self.scan_fn)
-        except Exception as e:
-            log.exception("scan failed")
-            text = f"{label} failed: {e}"
-        finally:
-            # Also after a failure: a broken scan must not be retried every few minutes.
-            # Recorded before `_busy` is cleared so the scheduler cannot see a stale time.
+            try:
+                text = f"{label}: " + await asyncio.to_thread(self.scan_fn)
+            except Exception as e:
+                log.exception("scan failed")
+                text = f"{label} failed: {e}"
+            # Recorded even after a failure (a broken scan must not be retried every few
+            # minutes), and before `_busy` is cleared so the scheduler cannot see a stale time.
             try:
                 await self.r.set(self.keys.last_scan, str(time.time()))
             except Exception:
                 log.exception("could not record the scan time")
+            await self._tell(text)
+            await self._match_and_send()
+        finally:
             self._busy = False
+
+    async def _match_and_send(self):
+        # Runs after a failed scan too: vacancies stored earlier may still be waiting.
+        if self.match_fn is not None:
+            try:
+                summary = await asyncio.to_thread(self.match_fn)
+                if summary:
+                    await self._tell(f"CV matching: {summary}")
+            except Exception as e:
+                log.exception("CV matching failed")
+                await self._tell(f"CV matching failed: {e}")
+        if self.send_fn is not None:
+            try:
+                await self.send_fn()
+            except Exception:
+                log.exception("could not send the matching vacancies")
+
+    async def _tell(self, text):
         try:
             await self.bot.send_message(self.admin_id, text)
         except Exception:
-            log.exception("could not report the scan result to the admin")
+            log.exception("could not report to the admin")
 
     async def seconds_until_due(self):
         last = await self.r.get(self.keys.last_scan)
@@ -155,7 +248,10 @@ def build_router(r, keys, admin_id, scanner=None):
         if scanner is None:
             await message.reply("Scanning is not configured.")
         elif scanner.spawn("Scan"):
-            await message.reply("Scan started. I'll report when it is done (and ask for a login code if needed).")
+            await message.reply(
+                "Scan started. I'll report when it is done, then check the new vacancies against "
+                "your CV and send the ones that match (and ask for a login code if needed)."
+            )
         else:
             await message.reply("A scan is already running.")
 
@@ -196,7 +292,10 @@ async def run():
     r = aioredis.from_url(redis_url, decode_responses=True)
     keys = Keys()
     bot = Bot(token)
-    scanner = Scanner(bot, r, keys, admin_id, interval=scan_interval())
+    scanner = Scanner(
+        bot, r, keys, admin_id, interval=scan_interval(),
+        match_fn=_match_job, send_fn=lambda: send_matches(bot, admin_id),
+    )
     dp = Dispatcher()
     dp.include_router(build_router(r, keys, admin_id, scanner))
 

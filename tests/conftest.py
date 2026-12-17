@@ -9,7 +9,8 @@ from hh import auth, bridge
 def isolated_env(monkeypatch):
     """No test may read the real .env or talk to the real environment."""
     monkeypatch.setattr(auth, "load_dotenv", lambda *a, **k: None)
-    for var in ("HH_EMAIL", "REDIS_URL", "HH_REDIS_PREFIX", "HH_CODE_TIMEOUT", "HH_DB_URL"):
+    for var in ("HH_EMAIL", "REDIS_URL", "HH_REDIS_PREFIX", "HH_CODE_TIMEOUT", "HH_DB_URL",
+                "OPENAI_KEY", "OPENAI_API_KEY", "OPENAI_MODEL", "AI_BASE_URL", "CV_PATH", "HH_MATCH_LIMIT"):
         monkeypatch.delenv(var, raising=False)
 
 
