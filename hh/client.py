@@ -165,17 +165,20 @@ class HH:
         self.session.cookies.update(self.cookies)
 
     @classmethod
-    def from_auth_dir(cls, auth_dir=DEFAULT_AUTH_DIR):
-        """Client from saved credentials; logs in (and saves them) if they are missing or expired."""
+    def from_auth_dir(cls, auth_dir=DEFAULT_AUTH_DIR, telegram=None):
+        """Client from saved credentials; logs in (and saves them) if they are missing or expired.
+
+        `telegram` is passed to `login_from_env` (True = always ask for the code via Telegram).
+        """
         try:
             hh = cls(*load_auth(auth_dir))
         except LoginError:
             log.info("no saved credentials - logging in")
-            return cls(*login_from_env(auth_dir=auth_dir))
+            return cls(*login_from_env(auth_dir=auth_dir, telegram=telegram))
 
         if not hh.is_authenticated():
             log.info("saved credentials expired - logging in")
-            return cls(*login_from_env(auth_dir=auth_dir))
+            return cls(*login_from_env(auth_dir=auth_dir, telegram=telegram))
         return hh
 
     def is_authenticated(self):

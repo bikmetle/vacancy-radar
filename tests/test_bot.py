@@ -184,3 +184,207 @@ class TestConfig:
         env = {"TG_BOT_TOKEN": " t ", "TG_ADMIN_ID": "42", "REDIS_URL": "redis://r"}
         monkeypatch.setattr(hhbot.os, "getenv", lambda k, d="": env.get(k, d))
         assert hhbot.read_config() == ("t", 42, "redis://r")
+
+
+class RecordingBot(FakeBot):
+    pass
+
+
+class TestScanner:
+    def make(self, async_redis, keys, scan_fn, interval=3600):
+        bot = RecordingBot()
+        return hhbot.Scanner(bot, async_redis, keys, ADMIN, scan_fn=scan_fn, interval=interval), bot
+
+    def test_run_reports_summary_and_records_time(self, async_redis, keys):
+        scanner, bot = self.make(async_redis, keys, lambda: "3 new")
+
+        async def go():
+            await scanner.run("Scan")
+            assert await async_redis.get(keys.last_scan) is not None
+
+        run(go())
+        assert [t for _, t in bot.sent] == ["Scan: 3 new"]
+        assert scanner.running is False
+
+    def test_failure_is_reported_and_still_recorded(self, async_redis, keys):
+        def boom():
+            raise RuntimeError("login failed: giving up")
+
+        scanner, bot = self.make(async_redis, keys, boom)
+
+        async def go():
+            await scanner.run("Scheduled scan")
+            assert await async_redis.get(keys.last_scan) is not None
+
+        run(go())
+        assert bot.sent[0][1] == "Scheduled scan failed: login failed: giving up"
+        assert scanner.running is False
+
+    def test_second_scan_is_refused_while_running(self, async_redis, keys):
+        import threading
+
+        gate = threading.Event()
+        scanner, bot = self.make(async_redis, keys, lambda: gate.wait(5) and "done")
+
+        async def go():
+            assert scanner.spawn("Scan") is True
+            assert scanner.running is True
+            assert scanner.spawn("Scan") is False       # refused immediately, no race
+            await scanner.run("Scan")                    # also a no-op
+            gate.set()
+            while scanner.running:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+
+        run(go())
+        assert [t for _, t in bot.sent] == ["Scan: done"]
+
+    def test_scan_runs_in_a_thread_so_the_loop_stays_responsive(self, async_redis, keys):
+        import threading
+        import time
+
+        gate = threading.Event()
+        scanner, _ = self.make(async_redis, keys, lambda: gate.wait(5) and "done")
+
+        async def go():
+            scanner.spawn("Scan")
+            started = time.monotonic()
+            await asyncio.sleep(0.05)                    # would stall if scan_fn blocked the loop
+            assert time.monotonic() - started < 1
+            gate.set()
+            while scanner.running:
+                await asyncio.sleep(0.01)
+
+        run(go())
+
+    def test_seconds_until_due(self, async_redis, keys):
+        import time
+
+        scanner, _ = self.make(async_redis, keys, lambda: "x", interval=100)
+
+        async def go():
+            assert await scanner.seconds_until_due() == 0           # never ran
+            await async_redis.set(keys.last_scan, str(time.time() - 30))
+            assert 60 < await scanner.seconds_until_due() <= 70
+            await async_redis.set(keys.last_scan, str(time.time() - 500))
+            assert await scanner.seconds_until_due() == 0
+
+        run(go())
+
+
+class TestCheckCommand:
+    @pytest.fixture
+    def setup(self, async_redis, keys, replies):
+        import threading
+
+        gate = threading.Event()
+        bot = RecordingBot()
+        scanner = hhbot.Scanner(bot, async_redis, keys, ADMIN, scan_fn=lambda: gate.wait(5) and "2 new")
+        dp = Dispatcher()
+        dp.include_router(hhbot.build_router(async_redis, keys, ADMIN, scanner))
+        return Chatter(dp), scanner, bot, gate
+
+    def test_check_starts_a_scan_and_reports_back(self, setup, replies):
+        chat, scanner, bot, gate = setup
+
+        async def go():
+            await chat.say("/check")
+            assert scanner.running
+            gate.set()
+            while scanner.running:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+
+        run(go())
+        assert "Scan started" in replies[0]
+        assert [t for _, t in bot.sent] == ["Scan: 2 new"]
+
+    def test_check_while_running_is_refused(self, setup, replies):
+        chat, scanner, bot, gate = setup
+
+        async def go():
+            await chat.say("/check")
+            await chat.say("/check")
+            gate.set()
+            while scanner.running:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+
+        run(go())
+        assert "Scan started" in replies[0] and "already running" in replies[1]
+        assert len(bot.sent) == 1
+
+    def test_check_from_a_stranger_is_ignored(self, setup, replies):
+        chat, scanner, bot, gate = setup
+        run(chat.say("/check", user=OTHER))
+        assert replies == [] and not scanner.running
+        gate.set()
+
+    def test_check_is_not_swallowed_by_the_catch_all(self, setup, replies):
+        chat, scanner, bot, gate = setup
+        run(chat.say("hello"))
+        assert "/check" in replies[0] and not scanner.running
+        gate.set()
+
+
+class TestScheduledScans:
+    def test_runs_immediately_when_never_run_then_waits(self, async_redis, keys):
+        calls = []
+        bot = RecordingBot()
+        scanner = hhbot.Scanner(bot, async_redis, keys, ADMIN, scan_fn=lambda: calls.append(1) or "ok", interval=3600)
+
+        async def go():
+            task = asyncio.create_task(hhbot.scheduled_scans(scanner, max_sleep=0.02))
+            await asyncio.sleep(0.3)
+            task.cancel()
+
+        run(go())
+        assert len(calls) == 1                                    # not again: next one is 1 h away
+        assert bot.sent[0][1] == "Scheduled scan: ok"
+
+    def test_runs_again_once_the_interval_has_passed(self, async_redis, keys):
+        calls = []
+        scanner = hhbot.Scanner(RecordingBot(), async_redis, keys, ADMIN,
+                                scan_fn=lambda: calls.append(1) or "ok", interval=0.2)
+
+        async def go():
+            task = asyncio.create_task(hhbot.scheduled_scans(scanner, max_sleep=0.02))
+            await asyncio.sleep(0.7)
+            task.cancel()
+
+        run(go())
+        assert 2 <= len(calls) <= 4
+
+    def test_recent_scan_delays_the_first_run(self, async_redis, keys):
+        import time
+
+        calls = []
+        scanner = hhbot.Scanner(RecordingBot(), async_redis, keys, ADMIN,
+                                scan_fn=lambda: calls.append(1) or "ok", interval=3600)
+
+        async def go():
+            await async_redis.set(keys.last_scan, str(time.time() - 60))
+            task = asyncio.create_task(hhbot.scheduled_scans(scanner, max_sleep=0.02))
+            await asyncio.sleep(0.2)
+            task.cancel()
+
+        run(go())
+        assert calls == []
+
+    def test_scheduler_survives_errors(self, async_redis, keys):
+        scanner = hhbot.Scanner(RecordingBot(), async_redis, keys, ADMIN, scan_fn=lambda: "ok")
+        calls = []
+
+        async def broken():
+            calls.append(1)
+            raise RuntimeError("redis down")
+
+        scanner.seconds_until_due = broken
+
+        async def go():
+            task = asyncio.create_task(hhbot.scheduled_scans(scanner, error_delay=0.01))
+            await asyncio.sleep(0.1)
+            task.cancel()
+
+        run(go())
+        assert len(calls) > 1

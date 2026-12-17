@@ -35,6 +35,7 @@ from sqlalchemy import (
     Text,
     create_engine,
     select,
+    update,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -167,6 +168,16 @@ def upsert_vacancy(session, data, search_query=None):
         created = False
     session.flush()
     return vacancy, created
+
+
+def touch_seen(session, vacancy_ids):
+    """Record that these vacancies showed up in a search again (refreshes last_seen_at)."""
+    vacancy_ids = [int(i) for i in vacancy_ids]
+    if vacancy_ids:
+        session.execute(
+            update(Vacancy).where(Vacancy.id.in_(vacancy_ids)).values(last_seen_at=utcnow())
+        )
+        session.flush()
 
 
 def set_match(session, vacancy_id, is_matching, reason=None, score=None, model=None):

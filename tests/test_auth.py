@@ -242,6 +242,20 @@ class TestLoginFromEnv:
         auth.login_from_env("me@example.com", terminal=True)
         assert "get_code" not in calls[0][1]
 
+    def test_telegram_flag_forces_telegram_without_redis_url(self, calls, monkeypatch):
+        from hh import bridge
+
+        class StubBridge:
+            def code_getter(self, email):
+                return "getter"
+
+            def send(self, text):
+                pass
+
+        monkeypatch.setattr(bridge, "TelegramBridge", StubBridge)
+        auth.login_from_env("me@example.com", telegram=True)   # REDIS_URL is not set
+        assert calls[0][1]["get_code"] == "getter"
+
     def test_telegram_when_redis_configured(self, calls, monkeypatch):
         from hh import bridge
 

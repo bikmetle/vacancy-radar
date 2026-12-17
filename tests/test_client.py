@@ -61,7 +61,7 @@ class TestFromAuthDir:
     def logins(self, monkeypatch):
         logins = []
 
-        def fake_login(auth_dir):
+        def fake_login(auth_dir, telegram=None):
             logins.append(auth_dir)
             return [{"name": "hhtoken", "value": "fresh"}], []
 
@@ -79,6 +79,14 @@ class TestFromAuthDir:
         hh = HH.from_auth_dir(tmp_path)
         assert logins == [tmp_path]
         assert hh.cookies == {"hhtoken": "fresh"}
+
+    def test_telegram_flag_is_passed_to_login(self, tmp_path, monkeypatch):
+        seen = []
+        monkeypatch.setattr(
+            client, "login_from_env", lambda auth_dir, telegram=None: seen.append(telegram) or ([], [])
+        )
+        HH.from_auth_dir(tmp_path, telegram=True)
+        assert seen == [True]
 
     def test_valid_credentials_do_not_login(self, tmp_path, logins, monkeypatch):
         save_auth([{"name": "hhtoken", "value": "good"}], [], tmp_path)

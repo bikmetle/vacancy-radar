@@ -121,3 +121,16 @@ def test_json_columns_round_trip(session):
     session.expire_all()
     v = session.get(db.Vacancy, 1)
     assert v.key_skills == ["Git"] and v.work_formats == ["REMOTE"] and v.contacts == {"email": "a@b.c"}
+
+
+def test_touch_seen_updates_only_given_ids(session):
+    db.upsert_vacancy(session, scraped(1))
+    db.upsert_vacancy(session, scraped(2))
+    for v in session.query(db.Vacancy):
+        v.last_seen_at = datetime(2020, 1, 1)
+    session.flush()
+    db.touch_seen(session, ["1"])
+    session.expire_all()
+    assert session.get(db.Vacancy, 1).last_seen_at.year >= 2026
+    assert session.get(db.Vacancy, 2).last_seen_at.year == 2020
+    db.touch_seen(session, [])  # no-op, must not fail

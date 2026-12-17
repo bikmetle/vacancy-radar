@@ -235,13 +235,19 @@ def _login(email, get_code, max_attempts):
     return cookies, headers
 
 
-def login_from_env(email=None, auth_dir=DEFAULT_AUTH_DIR, terminal=False):
-    """`login()` with codes entered through Telegram when REDIS_URL is set, else on the terminal."""
+def login_from_env(email=None, auth_dir=DEFAULT_AUTH_DIR, terminal=False, telegram=None):
+    """`login()` with codes entered through Telegram when REDIS_URL is set, else on the terminal.
+
+    `telegram=True` forces Telegram (for the bot, which must never block on stdin);
+    `terminal=True` forces the terminal.
+    """
     from . import bridge  # imported lazily so plain terminal use does not need redis running
 
     load_dotenv(PROJECT_ROOT / ".env")
     email = (email or os.getenv("HH_EMAIL", "")).strip()
-    if terminal or not bridge.is_configured():
+    if telegram is None:
+        telegram = not terminal and bridge.is_configured()
+    if not telegram:
         return login(email, auth_dir)
     tg = bridge.TelegramBridge()
     return login(email, auth_dir, get_code=tg.code_getter(email), notify=tg.send)
