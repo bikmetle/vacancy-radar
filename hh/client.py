@@ -2,6 +2,8 @@
 import json
 import logging
 import re
+from datetime import datetime
+from html import unescape
 
 import requests
 from bs4 import BeautifulSoup
@@ -59,6 +61,91 @@ def parse_applicable_vacancy_ids(html):
             ids.append(vacancy_id)
 
     return ids
+
+
+def _parse_datetime(value):
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except ValueError:
+        return None
+
+
+def _first(value):
+    """JSON-LD fields may be a single object or a list of them."""
+    return value[0] if isinstance(value, list) and value else value
+
+
+def parse_vacancy_page(html, vacancy_id):
+    """Structured fields of a vacancy page, keyed like the `Vacancy` model columns.
+
+    Returns None when the page has no JSON-LD posting (deleted / archived vacancy,
+    anti-bot page, ...). Contacts are not on the public page, so they are not included.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    script_tag = soup.find("script", type="application/ld+json")
+    if not script_tag:
+        return None
+    posting = json.loads(script_tag.string)
+
+    def text(qa):
+        el = soup.select_one(f'[data-qa="{qa}"]')
+        return el.get_text(" ", strip=True).replace("\xa0", " ") if el else None
+
+    salary = posting.get("baseSalary") or {}
+    salary_value = salary.get("value") or {}
+    if not isinstance(salary_value, dict):  # a single number: exact amount
+        salary_value = {"minValue": salary_value, "maxValue": salary_value}
+
+    if soup.select_one('[data-qa="vacancy-salary-compensation-type-gross"]'):
+        salary_gross = True
+    elif soup.select_one('[data-qa="vacancy-salary-compensation-type-net"]'):
+        salary_gross = False
+    else:
+        salary_gross = None
+
+    employer_link = soup.select_one('a[data-qa="vacancy-company-name"]')
+    employer_match = re.search(r"/employer/(\d+)", employer_link.get("href", "")) if employer_link else None
+
+    # The state JSON is embedded HTML-escaped (&#34;). Take the plain list of strings
+    # (["REMOTE", ...]), not the list of {id, text} objects that shares the key name.
+    work_formats = None
+    formats_match = re.search(r'workFormats(?:"|&quot;|&#34;):\s*(\[[^\]{}]*\])', html)
+    if formats_match:
+        try:
+            work_formats = json.loads(unescape(formats_match.group(1)))
+        except ValueError:
+            pass
+
+    address = (_first(posting.get("jobLocation")) or {}).get("address") or {}
+    employment_type = posting.get("employmentType")
+    if isinstance(employment_type, str):
+        employment_type = [employment_type]
+
+    description_html = posting.get("description", "")
+    return {
+        "id": int(vacancy_id),
+        "url": f"{BASE_URL}/vacancy/{vacancy_id}",
+        "title": posting.get("title"),
+        "description": BeautifulSoup(description_html, "html.parser").get_text(separator=" "),
+        "employer_id": int(employer_match.group(1)) if employer_match else None,
+        "employer_name": (posting.get("hiringOrganization") or {}).get("name"),
+        "area": address.get("addressLocality"),
+        "address": text("vacancy-view-raw-address"),
+        "salary_from": salary_value.get("minValue"),
+        "salary_to": salary_value.get("maxValue"),
+        "salary_currency": salary.get("currency"),
+        "salary_period": salary_value.get("unitText"),
+        "salary_gross": salary_gross,
+        "experience": text("vacancy-experience"),
+        "employment_type": employment_type,
+        "work_formats": work_formats,
+        "key_skills": [
+            el.get_text(" ", strip=True).replace("\xa0", " ")
+            for el in soup.select('[data-qa="skills-element"]')
+        ],
+        "published_at": _parse_datetime(posting.get("datePosted")),
+        "expires_at": _parse_datetime(posting.get("validThrough")),
+    }
 
 
 class HH:
@@ -138,19 +225,17 @@ class HH:
             raise VacancyIdsNotFoundError
         return ids
 
-    def get_vacancy_description(self, vacancy_id, query=DEFAULT_SEARCH["text"]):
-        """Plain-text description of a vacancy, or "" if the page has none."""
+    def get_vacancy(self, vacancy_id, query=DEFAULT_SEARCH["text"]):
+        """Structured vacancy fields (see `parse_vacancy_page`), or None if the page has none."""
         response = self.session.get(
             f"{BASE_URL}/vacancy/{vacancy_id}",
             params={"query": query, "hhtmFrom": "vacancy_search_list"},
+            timeout=30,
         )
         log.info("vacancy %s data fetched", vacancy_id)
+        return parse_vacancy_page(response.text, vacancy_id)
 
-        script_tag = BeautifulSoup(response.text, "html.parser").find(
-            "script", type="application/ld+json"
-        )
-        if not script_tag:
-            return ""
-
-        description_html = json.loads(script_tag.string).get("description", "")
-        return BeautifulSoup(description_html, "html.parser").get_text(separator=" ")
+    def get_vacancy_description(self, vacancy_id, query=DEFAULT_SEARCH["text"]):
+        """Plain-text description of a vacancy, or "" if the page has none."""
+        vacancy = self.get_vacancy(vacancy_id, query)
+        return vacancy["description"] if vacancy else ""
