@@ -62,27 +62,19 @@ Answer with one JSON object and nothing else, the same letter in two languages:
 """
 
 
-TG_SYSTEM_PROMPT = """\
-You screen messages from Telegram job groups for one candidate. Most messages are not \
-vacancies (chatter, questions, résumés of people looking for work, ads); first decide that, \
-then decide whether the candidate should apply, judging only from the CV below and the \
-message. Do not invent facts about either of them.
+TG_CLASSIFY_PROMPT = """\
+You sort messages from Telegram job groups. Most of them are not vacancies: chatter, \
+questions, the résumés of people looking for work, ads, news, courses. Decide whether the \
+message is a VACANCY: an employer or recruiter offering a specific job. Judge only the message; \
+do not decide whether anyone should apply.
 
-A message is a VACANCY when an employer or recruiter offers a job. It MATCHES when the \
-candidate meets its core requirements: the main language / stack, the seniority and years of \
-experience (a modest gap is fine, a large one is not), and the location and work format the CV \
-allows (check citizenship / work-authorisation and relocation requirements too). It does NOT \
-match when the role is mainly in a different stack or field, needs core skills the CV lacks, \
-is much more junior or senior, or cannot be done from where the candidate is or is willing \
-to be.
+Sometimes the message is only a short teaser and the description is on a page it links to; \
+that page's text then follows the message, and the two together are the vacancy.
 
 Answer with one JSON object and nothing else:
-{"is_vacancy": true or false, "is_matching": true or false (false for anything that is not \
-a vacancy), "score": integer 0-100 (how well it fits), "title": "the job title, short", \
-"company": "the hiring company's name, or an empty string if the message does not name one", \
-"reason": "one to three short sentences naming the deciding factors"}
-
-=== CV ===
+{"is_vacancy": true or false, "title": "the job title, short (empty if not a vacancy)", \
+"company": "the hiring company's name, or an empty string if the text does not name one", \
+"reason": "one short sentence"}
 """
 
 
@@ -95,8 +87,15 @@ class Verdict:
     is_matching: bool
     score: int | None
     reason: str
-    title: str = ""  # Telegram posts only: what the LLM read out of the free text
-    company: str = ""
+
+
+@dataclass
+class Classification:
+    """Step 1 for a Telegram message: is it a vacancy, and which one."""
+    is_vacancy: bool
+    title: str
+    company: str
+    reason: str
 
 
 @dataclass
@@ -215,48 +214,72 @@ def parse_verdict(text):
     return Verdict(flag, score, reason)
 
 
+POST_TEXT_LIMIT = 3000  # characters of the message itself sent to the model
+
+
 def describe_post(v):
-    """A Telegram message as plain text for the model."""
+    """A Telegram message (and the page it links to, if one was read) as plain text for the model."""
     text = (v.text or "").strip()
-    if len(text) > DESCRIPTION_LIMIT:
-        text = text[:DESCRIPTION_LIMIT] + " [...]"
-    return "\n".join((f"Group: {v.chat_title or '-'}", f"Posted by: {v.sender or '-'}", "", "Message:", text))
+    if len(text) > POST_TEXT_LIMIT:
+        text = text[:POST_TEXT_LIMIT] + " [...]"
+    lines = [f"Group: {v.chat_title or '-'}", f"Posted by: {v.sender or '-'}", "", "Message:", text]
+    linked = (getattr(v, "linked_text", None) or "").strip()
+    if linked:
+        if len(linked) > DESCRIPTION_LIMIT:
+            linked = linked[:DESCRIPTION_LIMIT] + " [...]"
+        lines += ["", "Page linked from the message:", linked]
+    return "\n".join(lines)
 
 
-def parse_post_verdict(text):
-    """Verdict for a Telegram post: `parse_verdict` plus is_vacancy, title and company."""
-    verdict = parse_verdict(text)
-    data = json.loads(text[text.find("{"):text.rfind("}") + 1])
-    verdict.title = str(data.get("title") or "").strip()[:200]
-    verdict.company = str(data.get("company") or "").strip()[:200]
-    if data.get("is_vacancy") in (False, "false", "no"):
-        verdict.is_matching = False
-        verdict.reason = ("Not a vacancy. " + verdict.reason).strip()
-    return verdict
+def _json_object(text):
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError(f"no JSON object in the answer: {text[:200]!r}")
+    try:
+        return json.loads(text[start:end + 1])
+    except ValueError as e:
+        raise ValueError(f"answer is not valid JSON: {text[:200]!r}") from e
 
 
-async def evaluate(client, model, cv, vacancy):
+def parse_classification(text):
+    """Classification from the model's answer; ValueError if it is not what the prompt asked for."""
+    data = _json_object(text)
+    flag = data.get("is_vacancy")
+    if isinstance(flag, str) and flag.strip().lower() in _TRUE | _FALSE:
+        flag = flag.strip().lower() in _TRUE
+    if not isinstance(flag, bool):
+        raise ValueError(f"'is_vacancy' is missing or not a boolean: {text[:200]!r}")
+    field = lambda key: str(data.get(key) or "").strip()  # noqa: E731
+    return Classification(flag, field("title")[:200], field("company")[:200], field("reason"))
+
+
+async def classify_post(client, model, cv, post):
+    """Step 1: ask the model whether a Telegram message is a vacancy. (`cv` is not needed, nor sent.)"""
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": TG_CLASSIFY_PROMPT},
+            {"role": "user", "content": describe_post(post)},
+        ],
+    )
+    return parse_classification(response.choices[0].message.content or "")
+
+
+async def evaluate_post(client, model, cv, post):
+    """Step 2: does the Telegram vacancy fit the CV? Same question and answer as for hh.ru."""
+    return await evaluate(client, model, cv, post, describe_post)
+
+
+async def evaluate(client, model, cv, vacancy, describe=describe_vacancy):
     """Ask the model about one vacancy. Raises on API errors or an unusable answer."""
     response = await client.chat.completions.create(
         model=model,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT + cv},
-            {"role": "user", "content": describe_vacancy(vacancy)},
+            {"role": "user", "content": describe(vacancy)},
         ],
     )
     return parse_verdict(response.choices[0].message.content or "")
-
-
-async def evaluate_post(client, model, cv, post):
-    """Ask the model about one Telegram message: is it a vacancy, and does it fit the CV?"""
-    response = await client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": TG_SYSTEM_PROMPT + cv},
-            {"role": "user", "content": describe_post(post)},
-        ],
-    )
-    return parse_post_verdict(response.choices[0].message.content or "")
 
 
 def parse_cover_letter(text):
@@ -309,8 +332,9 @@ def cover_letter_for_post(post):
 class Source:
     """Where vacancies to judge come from and where verdicts go: hh.ru rows or Telegram messages."""
     pending: Callable      # (session, limit) -> items without a verdict, newest first
-    evaluate: Callable     # async (client, model, cv, item) -> Verdict
+    evaluate: Callable     # async (client, model, cv, item) -> Verdict (or Classification)
     store: Callable        # (session, item, verdict, model) -> None
+    positive: Callable = lambda verdict: verdict.is_matching  # what counts as a hit in MatchResult.matched
 
 
 def _store_hh(session, vacancy, verdict, model):
@@ -318,12 +342,19 @@ def _store_hh(session, vacancy, verdict, model):
                  reason=verdict.reason, score=verdict.score, model=model)
 
 
+def _store_tg_check(session, post, found, model):
+    db.set_tg_vacancy_check(session, post.id, found.is_vacancy, title=found.title,
+                            employer_name=found.company, reason=found.reason, model=model)
+
+
 def _store_tg(session, post, verdict, model):
-    db.set_tg_match(session, post.id, verdict.is_matching, reason=verdict.reason, score=verdict.score,
-                    model=model, title=verdict.title, employer_name=verdict.company)
+    db.set_tg_match(session, post.id, verdict.is_matching, reason=verdict.reason, score=verdict.score, model=model)
 
 
 HH_SOURCE = Source(db.pending_match, evaluate, _store_hh)
+# Telegram messages, in two steps: is it a vacancy (no CV involved) -> does a vacancy fit the CV.
+TG_CLASSIFY_SOURCE = Source(db.pending_tg_vacancy_check, classify_post, _store_tg_check,
+                            positive=lambda found: found.is_vacancy)
 TG_SOURCE = Source(db.pending_tg_match, evaluate_post, _store_tg)
 
 
@@ -364,7 +395,7 @@ async def _match_pending(client, model, cv, session_factory, limit, max_failures
                 return
             in_a_row = 0
             result.evaluated += 1
-            result.matched += verdict.is_matching
+            result.matched += bool(source.positive(verdict))
 
         await asyncio.gather(*(judge(v) for v in pending))
         result.remaining = len(source.pending(session))
@@ -377,7 +408,8 @@ def match_pending(client, model, cv, session_factory=None, limit=DEFAULT_LIMIT,
                   max_failures=MAX_CONSECUTIVE_FAILURES, concurrency=CONCURRENCY, source=None):
     """Judge vacancies that have no verdict yet and store the verdicts. Returns a MatchResult.
 
-    `source` picks what is judged: hh.ru vacancies (default) or `TG_SOURCE`, Telegram messages.
+    `source` picks what is judged: hh.ru vacancies (default), or for Telegram messages
+    `TG_CLASSIFY_SOURCE` (step 1: is it a vacancy) / `TG_SOURCE` (step 2: does it fit the CV).
 
     Blocking (runs its own event loop; the bot calls it from a worker thread). Up to
     `concurrency` requests are in flight at once.
@@ -401,3 +433,48 @@ def run_job(limit=None, source=None):
     limit = limit or int(os.getenv("HH_MATCH_LIMIT") or DEFAULT_LIMIT)
     return match_pending(make_client(), os.getenv("OPENAI_MODEL") or DEFAULT_MODEL, cv, limit=limit,
                          source=source)
+
+
+DEFAULT_CLASSIFY_LIMIT = 500  # messages sorted per run; step 1 is cheap (no CV in the prompt)
+
+
+@dataclass
+class TgJobResult:
+    """Outcome of both steps over Telegram messages."""
+    classified: MatchResult  # `matched` = messages that are vacancies
+    matched: MatchResult     # `matched` = vacancies that fit the CV
+
+    def summary(self):
+        """Text for the admin; '' when there was nothing to do."""
+        c, m = self.classified, self.matched
+        parts = []
+        if c.evaluated or c.failed:
+            text = f"sorted {c.evaluated} new messages: {c.matched} are vacancies"
+            if c.failed:
+                text += f", {c.failed} could not be checked (will retry next time)"
+            if c.aborted:
+                text += f". Stopped early after {MAX_CONSECUTIVE_FAILURES} failures in a row"
+            if c.last_error:
+                text += f"\nLast error: {c.last_error}"
+            parts.append(text + ".")
+        if m.evaluated or m.failed:
+            parts.append(m.summary())
+        return "\n".join(parts)
+
+
+def run_tg_job(limit=None):
+    """The job used by the bot for Telegram messages: step 1 (is it a vacancy), then step 2 (does it fit the CV).
+
+    Like `run_job`, the CV is loaded first and the API key is needed only when there is work.
+    """
+    cv = load_cv()
+    db.init_db()
+    with db.Session() as session:
+        if not db.pending_tg_vacancy_check(session, 1) and not db.pending_tg_match(session, 1):
+            return TgJobResult(MatchResult(), MatchResult())
+    model = os.getenv("OPENAI_MODEL") or DEFAULT_MODEL
+    limit = limit or int(os.getenv("HH_MATCH_LIMIT") or DEFAULT_LIMIT)
+    classified = match_pending(make_client(), model, cv, limit=DEFAULT_CLASSIFY_LIMIT, source=TG_CLASSIFY_SOURCE)
+    if classified.aborted:  # the endpoint is down: do not try the second step against it
+        return TgJobResult(classified, MatchResult())
+    return TgJobResult(classified, match_pending(make_client(), model, cv, limit=limit, source=TG_SOURCE))

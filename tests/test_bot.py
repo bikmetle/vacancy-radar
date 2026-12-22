@@ -766,11 +766,12 @@ def _add_post(factory, mid, matching=True, sent=False, **over):
               "contacts": {"handles": ["@hr_bob"], "emails": ["hr@acme.io"]}}
     with factory() as s:
         db.add_tg_vacancy(s, -1001, mid, f"We hire a Python developer, remote #{mid}", f"h{mid}", **{**fields, **over})
+        post_id = s.query(db.TgVacancy).filter_by(message_id=mid).one().id
         if matching is not None:
-            db.set_tg_match(s, s.query(db.TgVacancy).filter_by(message_id=mid).one().id,
-                            matching, "Python and remote fit", 91, "m", "Python dev", "Acme")
+            db.set_tg_vacancy_check(s, post_id, True, "Python dev", "Acme", "a job offer", "m")
+            db.set_tg_match(s, post_id, matching, "Python and remote fit", 91, "m")
         if sent:
-            db.mark_tg_sent(s, s.query(db.TgVacancy).filter_by(message_id=mid).one().id)
+            db.mark_tg_sent(s, post_id)
         s.commit()
 
 
@@ -856,6 +857,19 @@ class TestSendTgMatches:
 
         assert run(hhbot.send_tg_matches(bot, ADMIN, factory, pause=0, letter_fn=boom)) == 1
         assert "Company contacts" not in bot.sent[1][1] and "Cover letter" not in bot.sent[1][1]
+
+
+class TestTgMatchJob:
+    def test_the_bot_job_reports_both_steps_and_is_silent_without_work(self, monkeypatch):
+        from hh.matcher import MatchResult, TgJobResult
+
+        monkeypatch.setattr(hhbot.hhmatcher, "run_tg_job", lambda: TgJobResult(
+            MatchResult(evaluated=4, matched=2), MatchResult(evaluated=2, matched=1)))
+        text = hhbot._tg_match_job()
+        assert text.splitlines()[0] == "sorted 4 new messages: 2 are vacancies."
+        assert text.splitlines()[1].startswith("checked 2 vacancies against the CV: 1 match")
+        monkeypatch.setattr(hhbot.hhmatcher, "run_tg_job", lambda: TgJobResult(MatchResult(), MatchResult()))
+        assert hhbot._tg_match_job() == ""
 
 
 class TestScannerWithTelegram:
@@ -1043,7 +1057,7 @@ class TestGroupCommands:
         run(chat.say("/addgroup jobs"))
         assert "TG_API_ID" in replies[0] and "tg-login" in replies[0]
 
-    def test_delgroup(self, async_redis, keys, replies):
+    def test_delgroup_disables(self, async_redis, keys, replies):
         from hh import db
 
         chat, factory = self.make(async_redis, keys)
@@ -1051,13 +1065,15 @@ class TestGroupCommands:
             db.upsert_tg_group(s, -1001, "Python Jobs")
             s.commit()
         run(chat.say("/delgroup -1001"))
-        run(chat.say("/delgroup -1001"))
+        run(chat.say("/delgroup -5"))
         run(chat.say("/delgroup"))
         run(chat.say("/delgroup jobs"))
-        assert replies[0].startswith("Removed") and replies[1].startswith("No such group")
+        assert replies[0].startswith("Disabled") and "even if it is in your Telegram folder" in replies[0]
+        assert replies[1].startswith("No such group")
         assert replies[2].startswith("Usage") and replies[3].startswith("Usage")
-        with factory() as s:
-            assert db.tg_groups(s) == []
+        with factory() as s:        # the row stays, so a folder sync does not bring the group back
+            assert [(g.chat_id, g.enabled) for g in db.tg_groups(s)] == [(-1001, False)]
+            assert db.tg_groups(s, enabled_only=True) == []
 
     def test_strangers_are_ignored(self, async_redis, keys, replies):
         chat, _ = self.make(async_redis, keys, FakeTg([self.info()]))

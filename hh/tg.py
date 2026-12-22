@@ -1,19 +1,25 @@
 """Vacancies from Telegram groups, read with the owner's own account (Telethon).
 
-    groups in `tg_groups`  ->  new messages  ->  store in `tg_vacancies`  ->  (matcher, contacts, bot)
+    Telegram folder (TG_FOLDER) + groups in `tg_groups`  ->  their UNREAD messages  ->  `tg_vacancies`
+        ->  step 1: is it a vacancy?  ->  step 2: does it fit the CV?  ->  contacts, cover letter, bot
 
 A bot account cannot read groups it is not a member of, so this logs in as a *user*
-(`python -m hh tg-login`, once, interactively; the session is saved in `auth/`). Which groups are
-searched is kept in the database (`db.TgGroup`) and managed from the bot: /addgroup, /groups, /delgroup.
+(`python -m hh tg-setup`, once; the session is saved in `auth/`). Which groups are searched:
 
-Reading is incremental: each group remembers the id of the newest message already read. The first
-time a group is read only the last `TG_BACKFILL_DAYS` days are taken. Messages that are too short
-to be a vacancy, or whose text was already stored (the same post in another group), are skipped.
-Everything after that - the LLM check against the CV, company contacts, the cover letter, sending
-to the admin - works like for hh.ru vacancies (hh/matcher.py, hh/contacts.py, hh/bot.py).
+* every group / channel in the Telegram folder named by `TG_FOLDER` (e.g. "Job"), added to the
+  database automatically, and
+* any group added by hand with /addgroup. /delgroup disables one (also a folder one).
 
-Settings in .env: TG_API_ID, TG_API_HASH (from https://my.telegram.org/apps), optional TG_SESSION
-(session file path, default auth/telegram), TG_BACKFILL_DAYS (default 3).
+Only messages you have not read yet are taken, and each is taken once: a group remembers the id of
+the newest message already read. Nothing is marked as read. Messages older than `TG_MAX_AGE_DAYS`,
+too short to be a vacancy, or whose text was already stored (the same post in another group) are
+skipped. Some posts only tease and keep the description on a teletype.in or telegra.ph page: that page is opened
+and its text is stored with the message, so both LLM steps see the whole vacancy.
+
+The LLM steps live in hh/matcher.py; contacts, the cover letter and sending in hh/contacts.py and hh/bot.py.
+
+Settings in .env: TG_API_ID, TG_API_HASH (from https://my.telegram.org/apps), TG_FOLDER (folder name),
+optional TG_SESSION (session file path, default auth/telegram), TG_MAX_AGE_DAYS (default 7).
 """
 import asyncio
 import hashlib
@@ -25,7 +31,11 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 
+from bs4 import BeautifulSoup
+
+from . import contacts as hhcontacts
 from . import db
 from .auth import PROJECT_ROOT
 from .contacts import EMAIL_RE, PHONE_RE, normalize_phone
@@ -33,8 +43,11 @@ from .contacts import EMAIL_RE, PHONE_RE, normalize_phone
 log = logging.getLogger(__name__)
 
 DEFAULT_SESSION = PROJECT_ROOT / "auth" / "telegram"
-DEFAULT_BACKFILL_DAYS = 3
+DEFAULT_MAX_AGE_DAYS = 7
 MAX_MESSAGES_PER_GROUP = 1000  # read per group per scan; older unread ones are skipped
+DESCRIPTION_HOSTS = ("teletype.in", "telegra.ph")  # pages that hold a vacancy's description
+MAX_LINKED_PAGES = 2  # description pages opened per message
+LINKED_PAGE_LIMIT = 8000  # characters kept of one page
 MIN_TEXT_LENGTH = 80  # shorter messages are chatter, not vacancies
 MAX_LISTED = 40  # chats shown by /addgroup without arguments
 
@@ -53,21 +66,24 @@ class GroupInfo:
 @dataclass
 class TgScanResult:
     groups: int = 0
-    read: int = 0  # messages looked at
+    folder_groups: int = 0  # groups in the Telegram folder
+    new_groups: int = 0  # of those, added to the database by this scan
+    read: int = 0  # unread messages looked at
     new: int = 0  # stored as candidate vacancies
     skipped: int = 0  # too short, empty or service messages
     duplicates: int = 0  # text already stored (e.g. the same post in another group)
     failed: list = field(default_factory=list)  # titles of groups that could not be read
-    pending_match: int = 0
+    pending_check: int = 0  # stored, step 1 (is it a vacancy?) not done yet
     seconds: float = 0.0
 
     def summary(self):
         if not self.groups:
             return "no groups to search yet. Add one with /addgroup."
         text = (
-            f"Telegram scan finished in {self.seconds:.0f}s: {self.groups} groups, {self.read} messages read, "
-            f"{self.new} new, {self.duplicates} duplicates, {self.skipped} too short or empty. "
-            f"{self.pending_match} waiting for CV match."
+            f"Telegram scan finished in {self.seconds:.0f}s: {self.groups} groups"
+            f"{f' ({self.new_groups} new from the folder)' if self.new_groups else ''}, "
+            f"{self.read} unread messages read, {self.new} new, {self.duplicates} duplicates, "
+            f"{self.skipped} too short or empty. {self.pending_check} waiting to be sorted."
         )
         if self.failed:
             text += f"\nCould not read: {', '.join(self.failed)}"
@@ -90,11 +106,16 @@ def read_config():
     return int(api_id), api_hash, os.getenv("TG_SESSION") or str(DEFAULT_SESSION)
 
 
-def backfill_days():
+def max_age_days():
     try:
-        return max(1, int(os.getenv("TG_BACKFILL_DAYS") or DEFAULT_BACKFILL_DAYS))
+        return max(1, int(os.getenv("TG_MAX_AGE_DAYS") or DEFAULT_MAX_AGE_DAYS))
     except ValueError:
-        return DEFAULT_BACKFILL_DAYS
+        return DEFAULT_MAX_AGE_DAYS
+
+
+def folder_name():
+    """Name of the Telegram folder whose groups are searched ('' = no folder, only groups added by hand)."""
+    return os.getenv("TG_FOLDER", "").strip()
 
 
 def make_client():
@@ -156,6 +177,42 @@ def _entity_urls(message):
     return [e.url for e in (getattr(message, "entities", None) or []) if getattr(e, "url", None)]
 
 
+def description_links(text, urls=()):
+    """Addresses of description pages (teletype.in, telegra.ph) in a message: in its text, or behind link text."""
+    found = re.findall(r"https?://[^\s<>\"')\]]+", text or "") + list(urls)
+    out = []
+    for url in found:
+        url = url.rstrip(".,;:!?")
+        host = (urlparse(url).hostname or "").lower()
+        if any(host == d or host.endswith("." + d) for d in DESCRIPTION_HOSTS) and urlparse(url).path.strip("/") \
+                and url not in out:
+            out.append(url)
+    return out[:MAX_LINKED_PAGES]
+
+
+def page_text(html):
+    """Readable text of an article page: its <article> (else <main>, else the body), without scripts and menus."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    for tag in soup(["script", "style", "noscript", "nav", "header", "footer", "form", "svg"]):
+        tag.decompose()
+    root = soup.find("article") or soup.find("main") or soup.body or soup
+    lines = (" ".join(line.split()) for line in root.get_text("\n").splitlines())
+    return "\n".join(line for line in lines if line)[:LINKED_PAGE_LIMIT]
+
+
+def fetch_description(urls):
+    """Blocking: the text of the description pages, each under its address; None if none could be read."""
+    parts = []
+    for url in urls:
+        html = hhcontacts.http_get(url) or hhcontacts.http_get(url)  # one retry: a miss would be final
+        text = page_text(html) if html else ""
+        if text:
+            parts.append(f"[{url}]\n{text}")
+        else:
+            log.warning("could not read the description page %s", url)
+    return "\n\n".join(parts) or None
+
+
 def _sender_name(message):
     """'@username' (or a name) of the person who wrote the message; None for channel posts and bots."""
     sender = getattr(message, "sender", None)
@@ -214,53 +271,88 @@ async def find_groups(client, query):
     return [_info(entity, utils.get_peer_id(entity))] if isinstance(entity, (Channel, Chat)) else []
 
 
+# --- the Telegram folder ----------------------------------------------------------
+
+def _folder_title(folder):
+    title = getattr(folder, "title", None)
+    return str(getattr(title, "text", title) or "")  # newer layers wrap the title in TextWithEntities
+
+
+async def folder_dialogs(client, name, dialogs):
+    """The groups / channels among `dialogs` that are in the Telegram folder called `name`.
+
+    Raises TgConfigError, listing the existing folders, when there is no such folder.
+    """
+    from telethon import utils
+    from telethon.tl.functions.messages import GetDialogFiltersRequest
+
+    result = await client(GetDialogFiltersRequest())
+    folders = [f for f in getattr(result, "filters", result) if hasattr(f, "include_peers")]
+    wanted = name.strip().lower()
+    folder = next((f for f in folders if _folder_title(f).strip().lower() == wanted), None)
+    if folder is None:
+        names = ", ".join(repr(_folder_title(f)) for f in folders) or "none"
+        raise TgConfigError(f"Telegram folder {name!r} not found (TG_FOLDER in .env). Your folders: {names}")
+
+    listed = {utils.get_peer_id(p) for p in [*folder.include_peers, *getattr(folder, "pinned_peers", [])]}
+    excluded = {utils.get_peer_id(p) for p in getattr(folder, "exclude_peers", [])}
+    # A folder may also include "all groups" / "all channels" by type.
+    return [
+        d for d in dialogs
+        if (d.is_group or d.is_channel) and d.id not in excluded and (
+            d.id in listed
+            or (getattr(folder, "groups", False) and d.is_group)
+            or (getattr(folder, "broadcasts", False) and d.is_channel and not d.is_group)
+        )
+    ]
+
+
 # --- the scan ---------------------------------------------------------------------
 
-async def scan(client, session_factory=None, backfill=None, max_messages=MAX_MESSAGES_PER_GROUP):
-    """Store new messages of every enabled group as candidate vacancies; returns a TgScanResult."""
+async def scan(client, session_factory=None, folder=None, max_age=None, max_messages=MAX_MESSAGES_PER_GROUP):
+    """Store the unread messages of every enabled group as candidate vacancies; returns a TgScanResult.
+
+    `folder` is the Telegram folder whose groups are added to the database first (new ones only:
+    groups already there, e.g. disabled with /delgroup, are left as they are).
+    """
     session_factory = session_factory or db.Session
-    backfill = backfill or backfill_days()
+    cutoff = db.utcnow() - timedelta(days=max_age or max_age_days())
     started = time.monotonic()
     result = TgScanResult()
+    dialogs = {d.id: d async for d in client.iter_dialogs()}
 
     with session_factory() as session:
+        if folder:
+            members = await folder_dialogs(client, folder, dialogs.values())
+            result.folder_groups = len(members)
+            known = {g.chat_id for g in db.tg_groups(session)}
+            for d in members:
+                if d.id not in known:
+                    db.upsert_tg_group(session, d.id, d.name, getattr(d.entity, "username", None))
+                    result.new_groups += 1
+            session.commit()
+
         groups = [(g.chat_id, g.title, g.username, g.last_message_id) for g in db.tg_groups(session, enabled_only=True)]
         result.groups = len(groups)
 
-        primed = False
         for chat_id, title, username, last_id in groups:
             try:
-                try:
-                    entity = await client.get_input_entity(chat_id)
-                except ValueError:  # not in the session's cache yet: load the dialog list once
-                    if primed:
-                        raise
-                    primed = True
-                    await client.get_dialogs()
-                    entity = await client.get_input_entity(chat_id)
-
-                cutoff = None if last_id else db.utcnow() - timedelta(days=backfill)
+                dialog = dialogs.get(chat_id)
+                if dialog is None:
+                    raise LookupError("the account is not in this chat any more")
+                # Unread = newer than what the account has read, and than what an earlier scan took.
+                after = max(last_id or 0, getattr(dialog.dialog, "read_inbox_max_id", 0) or 0)
                 newest = last_id or 0
-                async for message in client.iter_messages(entity, limit=max_messages, min_id=last_id or 0):
-                    newest = max(newest, message.id)
-                    if cutoff and db.to_utc_naive(message.date) < cutoff:
-                        break
-                    result.read += 1
-                    text = (getattr(message, "message", None) or "").strip()
-                    if len(text) < MIN_TEXT_LENGTH or getattr(message, "action", None):
-                        result.skipped += 1
-                        continue
-                    digest = text_hash(text)
-                    if db.tg_text_known(session, digest):
-                        result.duplicates += 1
-                        continue
-                    posted = db.to_utc_naive(message.date)
-                    added = db.add_tg_vacancy(
-                        session, chat_id, message.id, text, digest, chat_title=title,
-                        url=message_link(chat_id, message.id, username), sender=_sender_name(message),
-                        posted_at=posted, contacts=post_contacts(text, _entity_urls(message)) or None,
-                    )
-                    result.new += added is not None
+                if dialog.unread_count:
+                    async for message in client.iter_messages(dialog.input_entity, limit=max_messages, min_id=after):
+                        newest = max(newest, message.id)
+                        posted = db.to_utc_naive(message.date)
+                        if posted < cutoff:
+                            break  # newest first: everything after this is older still
+                        if getattr(message, "out", False):
+                            continue  # the owner's own message
+                        result.read += 1
+                        await _store_message(session, result, chat_id, title, username, message, posted)
 
                 group = session.get(db.TgGroup, chat_id)
                 group.last_message_id, group.last_scanned_at = newest or None, db.utcnow()
@@ -273,11 +365,34 @@ async def scan(client, session_factory=None, backfill=None, max_messages=MAX_MES
                 log.exception("could not read Telegram group %s (%s)", title, chat_id)
                 result.failed.append(title or str(chat_id))
 
-        result.pending_match = len(db.pending_tg_match(session))
+        result.pending_check = len(db.pending_tg_vacancy_check(session))
 
     result.seconds = time.monotonic() - started
     log.info(result.summary())
     return result
+
+
+async def _store_message(session, result, chat_id, title, username, message, posted):
+    text = (getattr(message, "message", None) or "").strip()
+    if getattr(message, "action", None):
+        result.skipped += 1
+        return
+    hidden = _entity_urls(message)
+    links = description_links(text, hidden)
+    if len(text) < MIN_TEXT_LENGTH and not links:
+        result.skipped += 1
+        return
+    digest = text_hash(" ".join([text, *links]))
+    if db.tg_text_known(session, digest):
+        result.duplicates += 1
+        return
+    linked = await asyncio.to_thread(fetch_description, links) if links else None
+    added = db.add_tg_vacancy(
+        session, chat_id, message.id, text, digest, chat_title=title,
+        url=message_link(chat_id, message.id, username), sender=_sender_name(message), posted_at=posted,
+        contacts=post_contacts(f"{text}\n{linked or ''}", hidden) or None, linked_text=linked,
+    )
+    result.new += added is not None
 
 
 class TgSource:
@@ -300,8 +415,8 @@ class TgSource:
             try:
                 if not await client.is_user_authorized():
                     raise TgConfigError(
-                        "the Telegram account is not logged in. Run `python -m hh tg-login` "
-                        "(in Docker: `docker compose run --rm bot python -m hh tg-login`) once."
+                        "the Telegram account is not logged in. Run `python -m hh tg-setup` "
+                        "(in Docker: `docker compose run --rm bot python -m hh tg-setup`) once."
                     )
                 yield client
             finally:
@@ -309,11 +424,12 @@ class TgSource:
 
     async def scan(self):
         factory = self.session_factory or db.Session
+        folder = folder_name()
         with factory() as session:
-            if not db.tg_groups(session, enabled_only=True):
+            if not folder and not db.tg_groups(session, enabled_only=True):
                 return TgScanResult()  # nothing to read: do not even connect
         async with self.connected() as client:
-            return await scan(client, factory)
+            return await scan(client, factory, folder=folder)
 
     async def dialogs(self):
         async with self.connected() as client:

@@ -224,3 +224,19 @@ class TestForTelegramVacancy:
         self.add_post(factory, "ООО Ромашка Софт")
         contacts.contacts_for_tg_vacancy(factory, 1, get)
         assert len(get.calls) == n
+
+
+class TestDecodeBody:
+    TEXT = "Вакансия: разработчик"
+
+    def test_no_charset_means_utf8_not_latin1(self):
+        assert contacts.decode_body(self.TEXT.encode("utf-8"), "text/html") == self.TEXT
+        assert contacts.decode_body(self.TEXT.encode("utf-8")) == self.TEXT
+
+    def test_declared_charset_wins(self):
+        assert contacts.decode_body(self.TEXT.encode("cp1251"), "text/html; charset=windows-1251") == self.TEXT
+        assert contacts.decode_body(self.TEXT.encode("utf-8"), 'text/html; charset="UTF-8"') == self.TEXT
+
+    def test_undeclared_cp1251_is_recognised_and_garbage_does_not_raise(self):
+        assert contacts.decode_body(self.TEXT.encode("cp1251"), "text/html") == self.TEXT
+        assert contacts.decode_body(b"\xff\xfe\x98", "text/html; charset=nonsense")

@@ -21,7 +21,8 @@ Typical use:
 
 Vacancies found in Telegram groups follow the same path in their own tables: `TgGroup` lists the
 groups to read, `TgVacancy` holds one message each (see hh/tg.py), with the same match / sent fields
-and the helpers `pending_tg_match`, `set_tg_match`, `unsent_tg_matches`, `mark_tg_sent`.
+and the helpers `pending_tg_vacancy_check` / `set_tg_vacancy_check` (is it a vacancy?),
+`pending_tg_match` / `set_tg_match` (does it fit the CV?), `unsent_tg_matches`, `mark_tg_sent`.
 
 All datetimes are stored as naive UTC (SQLite has no time zones).
 """
@@ -151,8 +152,10 @@ class TgGroup(Base):
 class TgVacancy(Base):
     """A message from a Telegram group that may be a vacancy; goes through the same pipeline as `Vacancy`.
 
-    `title` and `employer_name` are filled in by the LLM when it judges the message
-    (is_matching IS NULL  =>  not evaluated yet). `contacts` are the ones found in the post itself.
+    Two LLM steps, each leaving NULL until it ran:  `is_vacancy` (is this message a job offer at
+    all? the same step reads `title` and `employer_name`), then `is_matching` (does it fit the CV?;
+    only asked for vacancies). `contacts` are the ones found in the post itself; `linked_text` is
+    the text of the page the post links to for the description (teletype.in, telegra.ph), if any.
     """
     __tablename__ = "tg_vacancies"
 
@@ -167,14 +170,16 @@ class TgVacancy(Base):
     posted_at: Mapped[datetime | None] = mapped_column(DateTime)
     first_seen_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     contacts: Mapped[dict | None] = mapped_column(JSON)  # {"handles": [...], "emails": [...], "phones": [...]}
+    linked_text: Mapped[str | None] = mapped_column(Text)  # description read from a linked page, with its address
 
-    # --- filled in by the LLM ------------------------------------------------
+    # --- step 1: is it a vacancy? (is_vacancy IS NULL  =>  not checked yet) ---------
+    is_vacancy: Mapped[bool | None] = mapped_column(Boolean)
     title: Mapped[str | None] = mapped_column(String)
     employer_name: Mapped[str | None] = mapped_column(String)
 
-    # --- CV matching ------------------------------------------------------------
+    # --- step 2: does it match the CV? (only for vacancies; NULL  =>  not checked yet) -------
     is_matching: Mapped[bool | None] = mapped_column(Boolean)
-    match_reason: Mapped[str | None] = mapped_column(Text)
+    match_reason: Mapped[str | None] = mapped_column(Text)  # step 1 leaves its reason here until step 2 replaces it
     match_score: Mapped[int | None] = mapped_column(Integer)
     matched_at: Mapped[datetime | None] = mapped_column(DateTime)
     matched_by: Mapped[str | None] = mapped_column(String)
@@ -185,6 +190,7 @@ class TgVacancy(Base):
 
     __table_args__ = (
         UniqueConstraint("chat_id", "message_id", name="uq_tg_vacancies_message"),
+        Index("ix_tg_vacancies_is_vacancy", "is_vacancy"),
         Index("ix_tg_vacancies_is_matching", "is_matching"),
         Index("ix_tg_vacancies_sent_to_tg", "sent_to_tg"),
         Index("ix_tg_vacancies_text_hash", "text_hash"),
@@ -317,12 +323,15 @@ def upsert_tg_group(session, chat_id, title=None, username=None):
     return group, created
 
 
-def remove_tg_group(session, chat_id):
-    """Stop searching a group. Vacancies already stored from it stay. Returns False if it was unknown."""
+def disable_tg_group(session, chat_id):
+    """Stop searching a group but keep its row, so a Telegram folder sync does not bring it back.
+
+    Vacancies already stored from it stay. Returns False if the group is unknown.
+    """
     group = session.get(TgGroup, int(chat_id))
     if group is None:
         return False
-    session.delete(group)
+    group.enabled = False
     session.flush()
     return True
 
@@ -338,9 +347,22 @@ def add_tg_vacancy(session, chat_id, message_id, text, text_hash, **fields):
     return vacancy
 
 
-def set_tg_match(session, vacancy_id, is_matching, reason=None, score=None, model=None,
-                 title=None, employer_name=None):
-    """Record the CV-match verdict for a Telegram vacancy, with what the LLM read from the post."""
+def set_tg_vacancy_check(session, vacancy_id, is_vacancy, title=None, employer_name=None, reason=None, model=None):
+    """Step 1: record whether a Telegram message is a vacancy, with the title / company read from it."""
+    vacancy = session.get(TgVacancy, int(vacancy_id))
+    if vacancy is None:
+        raise KeyError(f"telegram vacancy {vacancy_id} is not in the database")
+    vacancy.is_vacancy = bool(is_vacancy)
+    vacancy.title = title or None
+    vacancy.employer_name = employer_name or None
+    vacancy.match_reason = reason or None
+    vacancy.matched_by = model
+    session.flush()
+    return vacancy
+
+
+def set_tg_match(session, vacancy_id, is_matching, reason=None, score=None, model=None):
+    """Step 2: record the CV-match verdict for a Telegram vacancy."""
     vacancy = session.get(TgVacancy, int(vacancy_id))
     if vacancy is None:
         raise KeyError(f"telegram vacancy {vacancy_id} is not in the database")
@@ -349,8 +371,6 @@ def set_tg_match(session, vacancy_id, is_matching, reason=None, score=None, mode
     vacancy.match_score = score
     vacancy.matched_by = model
     vacancy.matched_at = utcnow()
-    vacancy.title = title or None
-    vacancy.employer_name = employer_name or None
     session.flush()
     return vacancy
 
@@ -412,11 +432,22 @@ def tg_text_known(session, text_hash):
     return session.scalar(select(TgVacancy.id).where(TgVacancy.text_hash == text_hash).limit(1)) is not None
 
 
-def pending_tg_match(session, limit=None):
-    """Telegram messages not yet checked against the CV, newest first."""
+def pending_tg_vacancy_check(session, limit=None):
+    """Telegram messages not yet checked for being a vacancy (step 1), newest first."""
     stmt = (
         select(TgVacancy)
-        .where(TgVacancy.is_matching.is_(None))
+        .where(TgVacancy.is_vacancy.is_(None))
+        .order_by(TgVacancy.posted_at.desc(), TgVacancy.id.desc())
+        .limit(limit)
+    )
+    return list(session.scalars(stmt))
+
+
+def pending_tg_match(session, limit=None):
+    """Telegram vacancies not yet checked against the CV (step 2), newest first."""
+    stmt = (
+        select(TgVacancy)
+        .where(TgVacancy.is_vacancy.is_(True), TgVacancy.is_matching.is_(None))
         .order_by(TgVacancy.posted_at.desc(), TgVacancy.id.desc())
         .limit(limit)
     )

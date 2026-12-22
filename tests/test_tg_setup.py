@@ -1,3 +1,5 @@
+import pytest
+
 from hh import tg_setup
 
 
@@ -34,3 +36,21 @@ def test_ask_retries_until_valid_and_enter_keeps_current(monkeypatch):
 def test_api_hash_format():
     assert tg_setup.API_HASH_RE.fullmatch("0123456789abcdef0123456789abcdef")
     assert not tg_setup.API_HASH_RE.fullmatch("short")
+
+
+def test_missing_telethon_is_a_clear_error_before_any_question(monkeypatch):
+    import builtins
+    import sys
+
+    real_import = builtins.__import__
+
+    def no_telethon(name, *a, **k):
+        if name == "telethon":
+            raise ImportError(name)
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", no_telethon)
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked a question"))
+    with pytest.raises(SystemExit) as e:
+        tg_setup.main()
+    assert sys.executable in str(e.value) and "pip install -r requirements.txt" in str(e.value)

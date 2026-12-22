@@ -12,10 +12,11 @@
   also lists the company's contacts found on the internet (hh/contacts.py) and carries a short
   cover letter in Russian and English written by the LLM (hh/matcher.py).
 
-* After the hh.ru part of a scan, the same pipeline runs over the Telegram groups listed in the
-  database (hh/tg.py, read with the owner's own account through Telethon): new messages are
-  stored, judged by the LLM (is it a vacancy? does it fit the CV?), and the matching ones are sent
-  with the poster's contacts, the company's contacts from the internet and a cover letter.
+* After the hh.ru part of a scan, the same pipeline runs over the unread messages of the Telegram
+  groups (hh/tg.py, read with the owner's own account through Telethon; the groups are those in the
+  Telegram folder TG_FOLDER plus any added by hand). Each new message goes through two LLM steps -
+  is it a vacancy at all? then does that vacancy fit the CV? - and the matching ones are sent with
+  the poster's contacts, the company's contacts from the internet and a cover letter.
   Groups are managed with `/groups`, `/addgroup`, `/delgroup`.
 
 * `/review` pages through the vacancies the LLM judged *not* matching the CV, newest first, so
@@ -330,9 +331,8 @@ def _match_job():
 
 
 def _tg_match_job():
-    """Blocking: judge new Telegram messages; '' when there was nothing to do."""
-    result = hhmatcher.run_job(source=hhmatcher.TG_SOURCE)
-    return result.summary() if result.evaluated or result.failed else ""
+    """Blocking: sort new Telegram messages (vacancy or not), then match the vacancies; '' when there was nothing to do."""
+    return hhmatcher.run_tg_job().summary()
 
 
 async def _tg_scan(tg):
@@ -563,14 +563,15 @@ def build_router(r, keys, admin_id, scanner=None, tg=None, session_factory=None)
             await message.reply("Usage: /delgroup <id> (ids are in /groups).")
             return
 
-        def remove():
+        def disable():
             with factory() as session:
-                done = db.remove_tg_group(session, int(arg))
+                done = db.disable_tg_group(session, int(arg))
                 session.commit()
                 return done
 
-        if await asyncio.to_thread(remove):
-            await message.reply("Removed. Vacancies already found there stay in the database.")
+        if await asyncio.to_thread(disable):
+            await message.reply("Disabled: it is no longer read, even if it is in your Telegram folder. "
+                                "Vacancies already found there stay. /addgroup <id> turns it back on.")
         else:
             await message.reply("No such group. See /groups.")
 

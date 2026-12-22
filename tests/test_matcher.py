@@ -312,32 +312,45 @@ class TestRunJob:
         assert llm.calls[0][0] == "my-model" and CV in llm.calls[0][1][0]["content"]
 
 
-def post_answer(**over):
-    data = {"is_vacancy": True, "is_matching": True, "score": 85, "title": "Python dev", "company": "Acme",
-            "reason": "fits"}
+def check_answer(**over):
+    data = {"is_vacancy": True, "title": "Python dev", "company": "Acme", "reason": "a job offer"}
     return json.dumps({**data, **over})
 
 
 class PostLLM(FakeLLM):
-    """FakeLLM keyed by the first line of the user message ('Group: ...'); answers like a post verdict."""
+    """FakeLLM keyed by the first line of the user message ('Group: ...').
 
-    def __init__(self, answers=None, default=None):
-        super().__init__(answers, default or post_answer())
+    Answers step 1 (classification) with `check_answer`, step 2 (CV match) with the hh-style `answer`.
+    """
+
+    def __init__(self, answers=None, checks=None):
+        super().__init__(answers)
+        self.checks = checks or {}
 
     async def create(self, model, messages):
         await asyncio.sleep(0)
         self.calls.append((model, messages))
-        value = self.answers.get(messages[1]["content"].splitlines()[0], self.default)
+        first = messages[1]["content"].splitlines()[0]
+        if messages[0]["content"].startswith(matcher.TG_CLASSIFY_PROMPT):
+            value = self.checks.get(first, check_answer())
+        else:
+            value = self.answers.get(first, answer())
         if isinstance(value, Exception):
             raise value
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=value))])
 
+    def steps(self):
+        return ["classify" if m[0]["content"].startswith(matcher.TG_CLASSIFY_PROMPT) else "match" for _, m in self.calls]
 
-def add_post(factory, *ids, **over):
+
+def add_post(factory, *ids, vacancy=None, **over):
+    """Telegram messages. `vacancy` True / False sets the step-1 verdict (None = not checked yet)."""
     with factory() as s:
         for i in ids:
-            db.add_tg_vacancy(s, -1001, i, over.pop("text", f"hiring python dev #{i}"), f"h{i}",
-                              chat_title=f"G{i}", sender="@anna", posted_at=datetime.datetime(2026, 12, 17, i))
+            v = db.add_tg_vacancy(s, -1001, i, over.pop("text", f"hiring python dev #{i}"), f"h{i}",
+                                  chat_title=f"G{i}", sender="@anna", posted_at=datetime.datetime(2026, 12, 17, i), **over)
+            if vacancy is not None:
+                db.set_tg_vacancy_check(s, v.id, vacancy, "Python dev", "Acme")
         s.commit()
 
 
@@ -346,69 +359,103 @@ def get_post(factory, i):
         return s.query(db.TgVacancy).filter_by(message_id=i).one()
 
 
-class TestTelegramPosts:
-    def test_describe_post(self):
-        v = SimpleNamespace(chat_title="Jobs", sender="@anna", text="We hire")
+class TestDescribePost:
+    def test_message_only(self):
+        v = SimpleNamespace(chat_title="Jobs", sender="@anna", text="We hire", linked_text=None)
         assert matcher.describe_post(v) == "Group: Jobs\nPosted by: @anna\n\nMessage:\nWe hire"
         assert "Group: -" in matcher.describe_post(SimpleNamespace(chat_title=None, sender=None, text=None))
 
-    def test_long_post_is_cut(self):
-        text = matcher.describe_post(SimpleNamespace(chat_title="", sender="", text="x" * 10000))
-        assert len(text) < 6200 and text.endswith("[...]")
+    def test_the_linked_page_follows_the_message(self):
+        v = SimpleNamespace(chat_title="Jobs", sender="@anna", text="Python dev, details in the link",
+                            linked_text="[https://teletype.in/@a/b]\nRemote, 300k")
+        text = matcher.describe_post(v)
+        assert text.endswith("Message:\nPython dev, details in the link\n\nPage linked from the message:\n"
+                             "[https://teletype.in/@a/b]\nRemote, 300k")
 
-    def test_parse_reads_title_and_company(self):
-        v = matcher.parse_post_verdict(post_answer())
-        assert (v.is_matching, v.score, v.title, v.company, v.reason) == (True, 85, "Python dev", "Acme", "fits")
+    def test_long_parts_are_cut(self):
+        v = SimpleNamespace(chat_title="", sender="", text="Q" * 10000, linked_text="Z" * 20000)
+        text = matcher.describe_post(v)
+        assert text.count("Q") == matcher.POST_TEXT_LIMIT and text.count("Z") == matcher.DESCRIPTION_LIMIT
+        assert text.endswith("[...]")
 
-    def test_not_a_vacancy_never_matches(self):
-        v = matcher.parse_post_verdict(post_answer(is_vacancy=False, is_matching=True, reason="a question"))
-        assert v.is_matching is False and v.reason == "Not a vacancy. a question"
 
-    def test_missing_company_is_empty(self):
-        assert matcher.parse_post_verdict(post_answer(company=None)).company == ""
+class TestParseClassification:
+    def test_vacancy(self):
+        c = matcher.parse_classification(check_answer())
+        assert (c.is_vacancy, c.title, c.company, c.reason) == (True, "Python dev", "Acme", "a job offer")
 
-    def test_unusable_answer_raises(self):
+    def test_not_a_vacancy_and_missing_company(self):
+        c = matcher.parse_classification(f"```json\n{check_answer(is_vacancy=False, company=None, title='')}\n```")
+        assert (c.is_vacancy, c.title, c.company) == (False, "", "")
+
+    def test_string_booleans_are_accepted(self):
+        assert matcher.parse_classification(check_answer(is_vacancy="yes")).is_vacancy is True
+        assert matcher.parse_classification(check_answer(is_vacancy="No")).is_vacancy is False
+
+    @pytest.mark.parametrize("text", ["no json", "{not json}", '{"title": "x"}', '{"is_vacancy": "maybe"}'])
+    def test_unusable_answers_raise(self, text):
         with pytest.raises(ValueError):
-            matcher.parse_post_verdict("no json")
+            matcher.parse_classification(text)
 
-    def test_cv_and_post_are_sent(self, factory):
+
+class TestTelegramSteps:
+    def test_step_one_sends_no_cv(self, factory):
         add_post(factory, 1)
         llm = PostLLM()
+        c = asyncio.run(matcher.classify_post(llm, "m", CV, get_post(factory, 1)))
+        _, (system, user) = llm.calls[0]
+        assert CV not in system["content"] and system["content"] == matcher.TG_CLASSIFY_PROMPT
+        assert "hiring python dev #1" in user["content"] and c.is_vacancy
+
+    def test_step_two_is_the_normal_cv_match_over_the_post_text(self, factory):
+        add_post(factory, 1, vacancy=True, linked_text="[https://teletype.in/@a/b]\nRemote")
+        llm = PostLLM()
         v = asyncio.run(matcher.evaluate_post(llm, "m", CV, get_post(factory, 1)))
-        model, (system, user) = llm.calls[0]
-        assert CV in system["content"] and "not vacancies" in system["content"]
-        assert "hiring python dev #1" in user["content"] and v.company == "Acme"
+        _, (system, user) = llm.calls[0]
+        assert system["content"] == matcher.SYSTEM_PROMPT + CV
+        assert "Posted by: @anna" in user["content"] and "Remote" in user["content"] and v.is_matching
 
-    def test_match_pending_stores_verdict_and_what_the_llm_read(self, factory):
+    def test_classification_stores_what_the_llm_read(self, factory):
         add_post(factory, 1, 2)
-        llm = PostLLM({"Group: G2": post_answer(is_vacancy=False, is_matching=False, company="", title="")})
-        result = matcher.match_pending(llm, "gpt-x", CV, factory, source=matcher.TG_SOURCE)
-        assert (result.evaluated, result.matched, result.remaining) == (2, 1, 0)
-        ok, no = get_post(factory, 1), get_post(factory, 2)
-        assert (ok.is_matching, ok.title, ok.employer_name, ok.match_score, ok.matched_by) == (True, "Python dev", "Acme", 85, "gpt-x")
-        assert no.is_matching is False and no.employer_name is None and no.match_reason.startswith("Not a vacancy")
+        llm = PostLLM(checks={"Group: G2": check_answer(is_vacancy=False, title="", company="", reason="a question")})
+        result = matcher.match_pending(llm, "gpt-x", CV, factory, source=matcher.TG_CLASSIFY_SOURCE)
+        assert (result.evaluated, result.matched, result.remaining) == (2, 1, 0)   # matched = vacancies
+        yes, no = get_post(factory, 1), get_post(factory, 2)
+        assert (yes.is_vacancy, yes.title, yes.employer_name, yes.is_matching) == (True, "Python dev", "Acme", None)
+        assert (no.is_vacancy, no.employer_name, no.match_reason) == (False, None, "a question")
 
-    def test_hh_vacancies_are_untouched_by_the_telegram_source(self, factory):
+    def test_only_vacancies_go_to_the_cv_match(self, factory):
+        add_post(factory, 1, vacancy=True)
+        add_post(factory, 2, vacancy=False)
+        add_post(factory, 3)                       # not sorted yet
+        llm = PostLLM(answers={"Group: G1": answer(True, 77, "fits")})
+        result = matcher.match_pending(llm, "gpt-x", CV, factory, source=matcher.TG_SOURCE)
+        assert (result.evaluated, result.matched) == (1, 1) and len(llm.calls) == 1
+        v = get_post(factory, 1)
+        assert (v.is_matching, v.match_score, v.match_reason, v.matched_by, v.title) == (True, 77, "fits", "gpt-x", "Python dev")
+        assert get_post(factory, 2).is_matching is None and get_post(factory, 3).is_matching is None
+
+    def test_hh_vacancies_are_untouched_by_the_telegram_sources(self, factory):
         add(factory, 1)
         add_post(factory, 1)
-        matcher.match_pending(PostLLM(), "m", CV, factory, source=matcher.TG_SOURCE)
-        assert get(factory, 1).is_matching is None and get_post(factory, 1).is_matching is True
+        matcher.match_pending(PostLLM(), "m", CV, factory, source=matcher.TG_CLASSIFY_SOURCE)
+        assert get(factory, 1).is_matching is None and get_post(factory, 1).is_vacancy is True
 
     def test_failed_post_stays_pending(self, factory):
         add_post(factory, 1, 2)
-        llm = PostLLM({"Group: G1": RuntimeError("boom")})
-        result = matcher.match_pending(llm, "m", CV, factory, source=matcher.TG_SOURCE)
+        llm = PostLLM(checks={"Group: G1": RuntimeError("boom")})
+        result = matcher.match_pending(llm, "m", CV, factory, source=matcher.TG_CLASSIFY_SOURCE)
         assert (result.evaluated, result.failed, result.remaining) == (1, 1, 1)
-        assert get_post(factory, 1).is_matching is None
+        assert get_post(factory, 1).is_vacancy is None
 
     def test_cover_letter_uses_the_post_description(self, factory):
         add_post(factory, 1)
-        llm = PostLLM(default=json.dumps({"ru": "Привет", "en": "Hello"}))
+        llm = FakeLLM(default=json.dumps({"ru": "Привет", "en": "Hello"}))
         letter = asyncio.run(matcher.write_cover_letter(llm, "m", CV, get_post(factory, 1), matcher.describe_post))
         assert letter == ("Привет", "Hello") and "Posted by: @anna" in llm.calls[0][1][1]["content"]
 
 
-class TestRunJobTelegram:
+class TestRunTgJob:
     @pytest.fixture(autouse=True)
     def setup(self, factory, tmp_path, monkeypatch):
         monkeypatch.setattr(db, "Session", factory)
@@ -417,13 +464,52 @@ class TestRunJobTelegram:
         cv.write_text(CV, encoding="utf-8")
         monkeypatch.setenv("CV_PATH", str(cv))
 
-    def test_nothing_pending_needs_no_key(self):
-        assert matcher.run_job(source=matcher.TG_SOURCE).evaluated == 0
+    def test_nothing_pending_needs_no_key_and_says_nothing(self):
+        result = matcher.run_tg_job()
+        assert result.classified.evaluated == 0 and result.summary() == ""
 
-    def test_judges_pending_posts_only(self, factory, monkeypatch):
-        add(factory, 1)         # an hh vacancy is pending too, but it is not this source's business
-        add_post(factory, 1)
-        llm = PostLLM()
+    def test_missing_cv_is_reported_even_without_work(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CV_PATH", str(tmp_path / "nope.txt"))
+        with pytest.raises(MatchConfigError):
+            matcher.run_tg_job()
+
+    def test_both_steps_run_in_order(self, factory, monkeypatch):
+        add_post(factory, 1, 2, 3)
+        llm = PostLLM(checks={"Group: G3": check_answer(is_vacancy=False)}, answers={"Group: G2": answer(False, 20, "no")})
         monkeypatch.setattr(matcher, "make_client", lambda: llm)
-        result = matcher.run_job(source=matcher.TG_SOURCE)
-        assert result.evaluated == 1 and get(factory, 1).is_matching is None
+        result = matcher.run_tg_job()
+        assert llm.steps() == ["classify"] * 3 + ["match"] * 2
+        assert (result.classified.evaluated, result.classified.matched) == (3, 2)
+        assert (result.matched.evaluated, result.matched.matched) == (2, 1)
+        assert result.summary() == (
+            "sorted 3 new messages: 2 are vacancies.\n"
+            "checked 2 vacancies against the CV: 1 match, 1 do not.")
+        assert [get_post(factory, i).is_matching for i in (1, 2, 3)] == [True, False, None]
+
+    def test_vacancies_left_from_an_earlier_run_are_matched(self, factory, monkeypatch):
+        add_post(factory, 1, vacancy=True)
+        monkeypatch.setattr(matcher, "make_client", lambda: PostLLM())
+        result = matcher.run_tg_job()
+        assert result.classified.evaluated == 0 and result.matched.matched == 1
+        assert result.summary().startswith("checked 1 vacancies against the CV")
+
+    def test_match_limit_applies_to_step_two_only(self, factory, monkeypatch):
+        add_post(factory, 1, 2, 3)
+        monkeypatch.setenv("HH_MATCH_LIMIT", "1")
+        monkeypatch.setattr(matcher, "make_client", lambda: PostLLM())
+        result = matcher.run_tg_job()
+        assert (result.classified.evaluated, result.matched.evaluated, result.matched.remaining) == (3, 1, 2)
+
+    def test_a_dead_endpoint_skips_step_two(self, factory, monkeypatch):
+        add_post(factory, *range(1, 8), vacancy=None)
+        add_post(factory, 20, vacancy=True)
+        llm = PostLLM(checks={f"Group: G{i}": RuntimeError("down") for i in range(1, 8)})
+        monkeypatch.setattr(matcher, "make_client", lambda: llm)
+        result = matcher.run_tg_job()
+        assert result.classified.aborted and result.matched.evaluated == 0 and "match" not in llm.steps()
+        assert "Stopped early" in result.summary() and "Last error: RuntimeError: down" in result.summary()
+
+    def test_without_a_key_it_is_a_clear_error(self, factory, monkeypatch):
+        add_post(factory, 1)
+        with pytest.raises(MatchConfigError):
+            matcher.run_tg_job()

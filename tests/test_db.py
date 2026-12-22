@@ -173,12 +173,13 @@ class TestTelegramTables:
         session.commit()
         assert db.tg_groups(session)[0].chat_id == -1002345678901
 
-    def test_removing_a_group_keeps_its_vacancies(self, session):
+    def test_disabling_a_group_keeps_the_row_and_its_vacancies(self, session):
         db.upsert_tg_group(session, -1001, "Jobs")
         self.post(session, 1)
-        assert db.remove_tg_group(session, -1001) is True
-        assert db.remove_tg_group(session, -1001) is False
-        assert db.tg_groups(session) == [] and session.query(db.TgVacancy).count() == 1
+        assert db.disable_tg_group(session, -1001) is True
+        assert db.disable_tg_group(session, -5) is False
+        assert [g.enabled for g in db.tg_groups(session)] == [False]
+        assert db.tg_groups(session, enabled_only=True) == [] and session.query(db.TgVacancy).count() == 1
 
     def test_enabled_only(self, session):
         db.upsert_tg_group(session, -1, "a")
@@ -195,21 +196,38 @@ class TestTelegramTables:
         self.post(session, 1, digest="abc")
         assert db.tg_text_known(session, "abc") and not db.tg_text_known(session, "zzz")
 
-    def test_pipeline_pending_match_then_unsent_then_sent(self, session):
+    def test_linked_text_is_kept(self, session):
+        assert self.post(session, 1, linked_text="[https://teletype.in/@a/b]\nJob").linked_text.endswith("Job")
+
+    def test_step_one_then_step_two_then_sent(self, session):
         for i in (1, 2, 3):
             self.post(session, i)
-        assert [v.message_id for v in db.pending_tg_match(session)] == [3, 2, 1]
-        assert [v.message_id for v in db.pending_tg_match(session, 2)] == [3, 2]
-        v = db.set_tg_match(session, db.pending_tg_match(session)[1].id, True, "fits", 90, "m", "Python dev", "Acme")
-        assert (v.title, v.employer_name, v.is_matching, v.match_score, v.matched_by) == ("Python dev", "Acme", True, 90, "m")
-        db.set_tg_match(session, db.pending_tg_match(session)[0].id, False, "no", 10, "m")
-        assert len(db.pending_tg_match(session)) == 1
+        assert [v.message_id for v in db.pending_tg_vacancy_check(session)] == [3, 2, 1]
+        assert [v.message_id for v in db.pending_tg_vacancy_check(session, 2)] == [3, 2]
+        assert db.pending_tg_match(session) == []          # nothing is a vacancy yet
+
+        by_id = {v.message_id: v.id for v in db.pending_tg_vacancy_check(session)}
+        v = db.set_tg_vacancy_check(session, by_id[2], True, "Python dev", "Acme", "a job offer", "m")
+        assert (v.is_vacancy, v.title, v.employer_name, v.match_reason, v.is_matching) == (True, "Python dev", "Acme", "a job offer", None)
+        db.set_tg_vacancy_check(session, by_id[1], False, reason="a question")
+        assert [x.message_id for x in db.pending_tg_vacancy_check(session)] == [3]
+        assert [x.message_id for x in db.pending_tg_match(session)] == [2]   # only vacancies go on to step 2
+
+        v = db.set_tg_match(session, by_id[2], True, "fits", 90, "m2")
+        assert (v.is_matching, v.match_score, v.match_reason, v.matched_by, v.title) == (True, 90, "fits", "m2", "Python dev")
+        assert db.pending_tg_match(session) == []
         assert [x.id for x in db.unsent_tg_matches(session)] == [v.id]
         db.mark_tg_sent(session, v.id)
         assert db.unsent_tg_matches(session) == [] and session.get(db.TgVacancy, v.id).sent_to_tg_at
 
+    def test_a_rejected_vacancy_is_not_sent(self, session):
+        v = self.post(session, 1)
+        db.set_tg_vacancy_check(session, v.id, True)
+        db.set_tg_match(session, v.id, False, "wrong stack", 10, "m")
+        assert db.unsent_tg_matches(session) == [] and db.pending_tg_match(session) == []
+
     def test_unknown_vacancy_raises(self, session):
-        with pytest.raises(KeyError):
-            db.set_tg_match(session, 99, True)
-        with pytest.raises(KeyError):
-            db.mark_tg_sent(session, 99)
+        for call in (lambda: db.set_tg_vacancy_check(session, 99, True), lambda: db.set_tg_match(session, 99, True),
+                     lambda: db.mark_tg_sent(session, 99)):
+            with pytest.raises(KeyError):
+                call()

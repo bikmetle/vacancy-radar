@@ -108,10 +108,24 @@ def http_get(url, data=None):
         body = r.raw.read(MAX_BYTES, decode_content=True)
         if r.status_code != 200:
             return None
-        return body.decode(r.encoding or r.apparent_encoding or "utf-8", errors="replace")
+        return decode_body(body, r.headers.get("content-type", ""))
     except Exception as e:  # network, TLS, decoding: all mean "no page"
         log.info("could not fetch %s: %s", url, e)
         return None
+
+
+def decode_body(body, content_type=""):
+    """Page bytes -> text. The charset the server declares wins; without one the page is UTF-8, else Windows-1251.
+
+    (`requests` would assume ISO-8859-1 for a `text/html` answer without a charset, which garbles Russian pages.)
+    """
+    declared = re.search(r"charset=[\"']?([\w-]+)", content_type, re.IGNORECASE)
+    for encoding in ([declared.group(1)] if declared else []) + ["utf-8", "cp1251"]:
+        try:
+            return body.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return body.decode("utf-8", errors="replace")
 
 
 # --- parsing ----------------------------------------------------------------

@@ -62,8 +62,23 @@ async def check_session():
     return (f"{name} (@{me.username})" if me.username else name), groups
 
 
+def require_telethon():
+    """Fail before asking for anything when Telethon is missing, naming the Python that is running."""
+    try:
+        import telethon  # noqa: F401
+    except ImportError:
+        import sys
+
+        raise SystemExit(
+            f"error: Telethon is not installed for this Python ({sys.executable}).\n"
+            f"Install it with:  {sys.executable} -m pip install -r requirements.txt"
+        ) from None
+
+
 def main():
     from dotenv import load_dotenv
+
+    require_telethon()
 
     load_dotenv(ENV_PATH)  # current values become the defaults
     print("Telegram account setup\n")
