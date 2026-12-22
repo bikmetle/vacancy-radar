@@ -134,3 +134,24 @@ def test_touch_seen_updates_only_given_ids(session):
     assert session.get(db.Vacancy, 1).last_seen_at.year >= 2026
     assert session.get(db.Vacancy, 2).last_seen_at.year == 2020
     db.touch_seen(session, [])  # no-op, must not fail
+
+
+def test_rejected_page_newest_first_with_cursor(session):
+    for i in (1, 2, 3, 4):
+        db.upsert_vacancy(session, scraped(i, published_at=datetime(2026, 12, 10 + i)))
+    db.set_match(session, 1, False)
+    db.set_match(session, 2, True)          # matching: not listed
+    db.set_match(session, 3, False)
+    db.set_match(session, 4, False)
+    page, left = db.rejected_page(session, limit=2)
+    assert [v.id for v in page] == [4, 3] and left == 1
+    page, left = db.rejected_page(session, after=db.review_position(page[-1]), limit=2)
+    assert [v.id for v in page] == [1] and left == 0
+
+
+def test_rejected_page_without_publication_date_uses_first_seen(session):
+    db.upsert_vacancy(session, scraped(1, published_at=None))
+    db.set_match(session, 1, False)
+    page, left = db.rejected_page(session)
+    assert [v.id for v in page] == [1] and left == 0
+    assert db.rejected_page(session, after=db.review_position(page[0]))[0] == []

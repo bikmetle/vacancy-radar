@@ -33,7 +33,10 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    and_,
     create_engine,
+    func,
+    or_,
     select,
     update,
 )
@@ -270,3 +273,30 @@ def unsent_matches(session, limit=None):
         .limit(limit)
     )
     return list(session.scalars(stmt))
+
+
+def rejected_sort_key():
+    """Sort key for browsing vacancies by date: publication time, else when we first saw it."""
+    return func.coalesce(Vacancy.published_at, Vacancy.first_seen_at)
+
+
+def rejected_page(session, after=None, limit=5):
+    """Vacancies the LLM judged not matching the CV, newest first.
+
+    `after` is the `(sort_key datetime, id)` of the last vacancy already shown (see `review_position`);
+    only older ones are returned. Returns `(vacancies, remaining)`, where `remaining` is how many
+    older ones are left after this page.
+    """
+    key = rejected_sort_key()
+    base = select(Vacancy).where(Vacancy.is_matching.is_(False))
+    if after is not None:
+        after_key, after_id = after
+        base = base.where(or_(key < after_key, and_(key == after_key, Vacancy.id < after_id)))
+    page = list(session.scalars(base.order_by(key.desc(), Vacancy.id.desc()).limit(limit)))
+    total = session.scalar(select(func.count()).select_from(base.subquery()))
+    return page, total - len(page)
+
+
+def review_position(vacancy):
+    """The `after` cursor that continues right behind `vacancy` in `rejected_page`."""
+    return vacancy.published_at or vacancy.first_seen_at, vacancy.id

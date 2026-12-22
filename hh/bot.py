@@ -12,6 +12,10 @@
   also lists the company's contacts found on the internet (hh/contacts.py) and carries a short
   cover letter in Russian and English written by the LLM (hh/matcher.py).
 
+* `/review` pages through the vacancies the LLM judged *not* matching the CV, newest first, so
+  the admin can double-check the verdicts. The position is kept in Redis; `/review reset` starts
+  over from the newest.
+
 Only messages from TG_ADMIN_ID are handled; everyone else is ignored.
 
 Run:  python -m hh bot        (needs TG_BOT_TOKEN, TG_ADMIN_ID, REDIS_URL in .env)
@@ -21,10 +25,11 @@ import json
 import logging
 import os
 import time
+from datetime import datetime
 
 import redis.asyncio as aioredis
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
 from . import contacts as hhcontacts
@@ -41,6 +46,8 @@ SCAN_MAX_SLEEP = 10 * 60  # re-check the schedule at least this often (a manual 
 MATCH_SEND_LIMIT = 50  # matches sent per run; the rest stay unsent and go out next time
 MATCH_SEND_PAUSE = 1.0  # seconds between messages (Telegram throttles a chat to about 1/s)
 TELEGRAM_TEXT_LIMIT = 4096
+REVIEW_PAGE_SIZE = 5  # rejected vacancies shown per /review
+REVIEW_PAUSE = 0.5  # seconds between those messages
 
 
 class ConfigError(Exception):
@@ -84,6 +91,17 @@ def _money(v):
     return " ".join(x for x in (amount.replace(",", " "), v.salary_currency, "gross" if v.salary_gross else None) if x)
 
 
+def _facts(v):
+    """Title, company, pay and date of a vacancy, one per line."""
+    facts = [
+        v.title or f"Vacancy {v.id}",
+        " · ".join(x for x in (v.employer_name, v.area) if x),
+        " · ".join(x for x in (_money(v), ", ".join(v.work_formats or []).lower()) if x),
+        f"published {v.published_at:%Y-%m-%d}" if v.published_at else "",
+    ]
+    return "\n".join(x for x in facts if x)
+
+
 def format_contacts(contacts):
     """The 'company contacts' block; '' when contact search is off (None)."""
     if contacts is None:
@@ -108,19 +126,66 @@ def format_match(v, contacts=None, letter=None):
     when the text would not fit into one Telegram message.
     """
     score = f"{v.match_score}/100" if v.match_score is not None else "match"
-    facts = [
-        v.title or f"Vacancy {v.id}",
-        " · ".join(x for x in (v.employer_name, v.area) if x),
-        " · ".join(x for x in (_money(v), ", ".join(v.work_formats or []).lower()) if x),
-        f"published {v.published_at:%Y-%m-%d}" if v.published_at else "",
-    ]
-    groups = ["\n".join(x for x in facts if x), f"{score}: {v.match_reason or ''}".strip(),
-              format_contacts(contacts), v.url]
+    groups = [_facts(v), f"{score}: {v.match_reason or ''}".strip(), format_contacts(contacts), v.url]
     text = "\n\n".join(g for g in groups if g)[:TELEGRAM_TEXT_LIMIT]
     letter_text = format_cover_letter(letter)
     if letter_text and len(text) + 2 + len(letter_text) <= TELEGRAM_TEXT_LIMIT:
         text += "\n\n" + letter_text
     return text
+
+
+def format_rejected(v):
+    """Telegram text for a vacancy the LLM judged not matching the CV, with its reason."""
+    score = f"not matching, {v.match_score}/100" if v.match_score is not None else "not matching"
+    groups = [_facts(v), f"{score}: {v.match_reason or 'no reason recorded'}", v.url]
+    return "\n\n".join(g for g in groups if g)[:TELEGRAM_TEXT_LIMIT]
+
+
+async def read_review_cursor(r, keys):
+    """Where /review stopped: `(datetime, id)`, or None to start from the newest."""
+    raw = await r.get(keys.review_cursor)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        return datetime.fromisoformat(data["at"]), int(data["id"])
+    except (ValueError, KeyError, TypeError):
+        log.warning("ignoring a broken review cursor: %r", raw)
+        return None
+
+
+async def review_rejected(bot, r, keys, admin_id, session_factory=None, size=REVIEW_PAGE_SIZE,
+                          pause=REVIEW_PAUSE, restart=False):
+    """Send the next page of not-matching vacancies, newest to oldest, and move the cursor.
+
+    The cursor advances only past messages Telegram accepted. Returns a status line for the admin.
+    """
+    factory = session_factory or db.Session
+    if restart:
+        await r.delete(keys.review_cursor)
+    after = await read_review_cursor(r, keys)
+
+    def load():
+        with factory() as session:
+            return db.rejected_page(session, after, size)
+
+    page, remaining = await asyncio.to_thread(load)
+    if not page:
+        if after is None:
+            return "No rejected vacancies yet."
+        return "That was the last one. /review reset starts again from the newest."
+    for i, vacancy in enumerate(page):
+        try:
+            await bot.send_message(admin_id, format_rejected(vacancy))
+        except Exception:
+            log.exception("could not send vacancy %s for review", vacancy.id)
+            return "Could not send a vacancy; /review continues from there."
+        at, vid = db.review_position(vacancy)
+        await r.set(keys.review_cursor, json.dumps({"at": at.isoformat(), "id": vid}))
+        if pause and i < len(page) - 1:
+            await asyncio.sleep(pause)
+    return f"{remaining} older not matching left. /review for more." if remaining else \
+        "That was the last one. /review reset starts again from the newest."
 
 
 async def send_matches(bot, admin_id, session_factory=None, limit=MATCH_SEND_LIMIT, pause=MATCH_SEND_PAUSE,
@@ -304,6 +369,12 @@ def build_router(r, keys, admin_id, scanner=None):
         else:
             await message.reply("A scan is already running.")
 
+    @router.message(Command("review"))
+    async def on_review(message: Message, command: CommandObject):
+        restart = (command.args or "").strip().lower() == "reset"
+        status = await review_rejected(message.bot, r, keys, admin_id, restart=restart)
+        await message.reply(status)
+
     @router.message(F.reply_to_message, F.text)
     async def on_reply(message: Message):
         if not await r.exists(keys.code_msg(message.reply_to_message.message_id)):
@@ -321,7 +392,7 @@ def build_router(r, keys, admin_id, scanner=None):
 
     @router.message()
     async def on_other(message: Message):
-        await message.reply("Send /check to scan hh.ru. To enter a login code, reply to the message that asks for it.")
+        await message.reply("Send /check to scan hh.ru, or /review to look through the vacancies that did not match your CV. To enter a login code, reply to the message that asks for it.")
 
     return router
 

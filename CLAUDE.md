@@ -16,7 +16,7 @@ scan hh.ru  ->  store in SQLite  ->  LLM matches against CV.txt  ->  find compan
 - `hh/matcher.py`: LLM (OpenAI-compatible API) checks pending vacancies against `CV.txt`.
 - `hh/contacts.py`: best-effort search for a company's public contacts (DuckDuckGo HTML + plain HTTP), cached in the DB.
 - `hh/db.py`: SQLAlchemy models and helpers; SQLite `vacancies.db`.
-- `hh/bot.py`: aiogram Telegram bot; admin remote control, scheduled scans every `HH_SCAN_INTERVAL_HOURS`, `/check` starts one.
+- `hh/bot.py`: aiogram Telegram bot; admin remote control, scheduled scans every `HH_SCAN_INTERVAL_HOURS`, `/check` starts one, `/review` pages through vacancies judged not matching (newest first; `/review reset` restarts).
 - `hh/bridge.py`: Redis bridge so the login code (emailed by hh.ru) can be sent to the blocked login process through the Telegram bot.
 - `auto-apply.py`, `test.py`: older standalone scripts, not part of the `hh` package.
 - `tests/`: pytest (`requirements-dev.txt`, uses fakeredis).

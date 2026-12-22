@@ -654,3 +654,103 @@ class TestScannerWithMatching:
         scanner._match_and_send = spy
         run(scanner.run("Scan"))
         assert seen[0] is not None
+
+
+# --- /review: not-matching vacancies, newest to oldest ------------------------------
+
+def _rejected_factory():
+    """Vacancies 1..4 published on consecutive days (4 newest); 2 matches, 5 is not judged yet."""
+    from hh import db
+
+    factory = _match_factory()
+    for i in (1, 2, 3, 4):
+        _add_match(factory, i, matching=(i == 2), published_at=datetime.datetime(2026, 12, 10 + i, 4, 0))
+    with factory() as s:
+        db.upsert_vacancy(s, {"id": 5, "url": "https://hh.ru/vacancy/5", "published_at": datetime.datetime(2026, 12, 20)})
+        s.commit()
+    return factory
+
+
+class TestFormatRejected:
+    def test_shows_verdict_reason_and_link(self):
+        factory = _match_factory()
+        _add_match(factory, 7, matching=False)
+        with factory() as s:
+            text = hhbot.format_rejected(s.get(hhbot.db.Vacancy, 7))
+        assert text.splitlines()[0] == "Job 7"
+        assert "not matching, 88/100: Python and remote fit" in text
+        assert text.endswith("https://hh.ru/vacancy/7")
+
+
+class TestReview:
+    def go(self, factory, async_redis, keys, bot=None, **kw):
+        bot = bot or FakeBot()
+        status = run(hhbot.review_rejected(bot, async_redis, keys, ADMIN, factory, pause=0, **kw))
+        return bot, status
+
+    def test_pages_from_newest_to_oldest_without_repeats(self, async_redis, keys):
+        factory = _rejected_factory()
+        bot, status = self.go(factory, async_redis, keys, size=2)
+        assert [t.splitlines()[0] for _, t in bot.sent] == ["Job 4", "Job 3"]
+        assert status == "1 older not matching left. /review for more."
+        bot, status = self.go(factory, async_redis, keys, size=2)
+        assert [t.splitlines()[0] for _, t in bot.sent] == ["Job 1"]
+        assert "last one" in status
+        bot, status = self.go(factory, async_redis, keys, size=2)
+        assert bot.sent == [] and "last one" in status
+
+    def test_only_not_matching_vacancies_are_shown(self, async_redis, keys):
+        bot, _ = self.go(_rejected_factory(), async_redis, keys)
+        assert [t.splitlines()[0] for _, t in bot.sent] == ["Job 4", "Job 3", "Job 1"]  # not 2 (match), not 5 (pending)
+
+    def test_restart_begins_from_the_newest(self, async_redis, keys):
+        factory = _rejected_factory()
+        self.go(factory, async_redis, keys, size=2)
+        bot, _ = self.go(factory, async_redis, keys, size=2, restart=True)
+        assert [t.splitlines()[0] for _, t in bot.sent] == ["Job 4", "Job 3"]
+
+    def test_same_publication_time_is_still_paged_by_id(self, async_redis, keys):
+        factory = _match_factory()
+        for i in (1, 2, 3):
+            _add_match(factory, i, matching=False)  # all published at the same moment
+        seen = []
+        for _ in range(3):
+            bot, _ = self.go(factory, async_redis, keys, size=1)
+            seen += [t.splitlines()[0] for _, t in bot.sent]
+        assert seen == ["Job 3", "Job 2", "Job 1"]
+
+    def test_nothing_rejected_yet(self, async_redis, keys):
+        bot, status = self.go(_match_factory(), async_redis, keys)
+        assert bot.sent == [] and status == "No rejected vacancies yet."
+
+    def test_failed_send_keeps_the_cursor_on_the_last_delivered(self, async_redis, keys):
+        factory = _rejected_factory()
+        bot = FakeBot(fail_first=True)
+        _, status = self.go(factory, async_redis, keys, bot=bot)
+        assert bot.sent == [] and "Could not send" in status
+        bot, _ = self.go(factory, async_redis, keys)
+        assert [t.splitlines()[0] for _, t in bot.sent][0] == "Job 4"  # nothing was skipped
+
+    def test_broken_cursor_starts_over(self, async_redis, keys):
+        run(async_redis.set(keys.review_cursor, "garbage"))
+        bot, _ = self.go(_rejected_factory(), async_redis, keys)
+        assert bot.sent[0][1].startswith("Job 4")
+
+
+class TestReviewCommand:
+    def test_command_replies_with_status_and_reset_is_passed(self, dispatcher, async_redis, keys, replies, monkeypatch):
+        calls = []
+
+        async def fake_review(bot, r, k, admin_id, restart=False, **kw):
+            calls.append(restart)
+            return "status"
+
+        monkeypatch.setattr(hhbot, "review_rejected", fake_review)
+        chat = Chatter(dispatcher)
+        run(chat.say("/review"))
+        run(chat.say("/review reset"))
+        assert calls == [False, True] and replies == ["status", "status"]
+
+    def test_other_users_are_ignored(self, dispatcher, replies):
+        run(Chatter(dispatcher).say("/review", user=OTHER))
+        assert replies == []
