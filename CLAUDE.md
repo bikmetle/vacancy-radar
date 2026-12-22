@@ -34,7 +34,8 @@ Git-ignored, never commit: `.env`, `auth/`, `CV.txt`, `vacancies.db`, `hh-login/
 - Local: `python -m hh bot` (needs Redis at `REDIS_URL`).
 - Docker: `docker compose up -d --build` (set `APP_UID=$(id -u)` in `.env` if your host uid is not 1000). Compose runs the bot plus Redis, mounts `./auth` and `./CV.txt`,
   keeps the DB in the `data` volume, and overrides `REDIS_URL` / `HH_DB_URL`.
-  Inside a container `AI_BASE_URL` must not be `127.0.0.1`; use `http://host.docker.internal:<port>/v1`.
+  The LLM goes through a `caddy` service (`caddy/Caddyfile`, same rewriting proxy as the one on the dev machine, to
+  opencode.ai); compose sets `AI_BASE_URL=http://caddy:8787/v1` for the bot, so `.env` keeps the local `127.0.0.1:8787` value.
 - Tests: `pytest`.
 
 ## Deployment (VPS)
