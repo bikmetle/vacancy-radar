@@ -11,7 +11,7 @@ The same pipeline then runs over messages of Telegram groups the owner's own acc
 
 ## Layout
 
-- `hh/__main__.py`: CLI: `python -m hh login` (log in to hh.ru), `python -m hh tg-login` (log the Telegram account in for
+- `hh/__main__.py`: CLI: `python -m hh login` (log in to hh.ru), `python -m hh tg-setup` (guided Telegram setup: keys, login, group list) and `tg-login` (the login step alone, for
   Telethon, interactive, once) and `python -m hh bot` (run the Telegram bot).
 - `hh/auth.py`: hh.ru login with an emailed one-time code; cookies/headers saved to `auth/`.
 - `hh/client.py`: hh.ru HTTP client (search, vacancy fetch); logs in on its own when credentials are missing or expired.
@@ -49,8 +49,9 @@ Git-ignored, never commit: `.env`, `auth/` (holds the Telegram session, i.e. ful
   keeps the DB in the `data` volume, and overrides `REDIS_URL` / `HH_DB_URL`.
   The LLM goes through a `caddy` service (`caddy/Caddyfile`, same rewriting proxy as the one on the dev machine, to
   opencode.ai); compose sets `AI_BASE_URL=http://caddy:8787/v1` for the bot, so `.env` keeps the local `127.0.0.1:8787` value.
-- Telegram groups, first time: `python -m hh tg-login` (Docker: `docker compose run --rm bot python -m hh tg-login`;
-  asks for phone, code and 2FA password on the terminal), then `/addgroup` in the bot.
+- Telegram groups, first time: `python -m hh tg-setup` (Docker: `docker compose run --rm bot python -m hh tg-setup`;
+  saves `TG_API_ID` / `TG_API_HASH` to `.env`, logs in with phone, code and 2FA password, lists your groups), then `/addgroup`
+  in the bot. `tg-login` is the login step alone.
 - Tests: `pytest`.
 
 ## Deployment (VPS)
