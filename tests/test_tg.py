@@ -46,7 +46,12 @@ class FakeClient:
     def __init__(self, messages=None, dialogs=None, folders=(), authorized=True):
         self.messages, self.folders, self.authorized = messages or {}, list(folders), authorized
         self.dialog_list = list(dialogs if dialogs is not None else [dialog(c) for c in self.messages])
-        self.calls, self.connected = [], False
+        self.calls, self.acks, self.ack_error, self.connected = [], [], None, False
+
+    async def send_read_acknowledge(self, entity, max_id=None):
+        if self.ack_error:
+            raise self.ack_error
+        self.acks.append((entity, max_id))
 
     async def connect(self):
         self.connected = True
@@ -288,6 +293,69 @@ class TestScanUnread:
 
     def test_summary_without_groups_points_to_addgroup(self):
         assert "/addgroup" in tg.TgScanResult().summary()
+
+
+class TestMarkRead:
+    def test_a_group_is_marked_read_up_to_its_newest_message(self, factory):
+        add_group(factory)
+        client = FakeClient({-1001: [msg(7, LONG + "7"), msg(6, LONG + "6"), msg(5, "short")]}, [dialog(-1001, read_max=4)])
+        result = run(tg.scan(client, factory))
+        assert client.acks == [(-1001, 7)] and result.marked_read == 1
+        assert "Marked 1 groups as read" in result.summary()
+
+    def test_messages_are_stored_before_the_chat_is_marked(self, factory):
+        add_group(factory)
+        client = FakeClient({-1001: [msg(2, LONG + "2"), msg(1, LONG + "1")]})
+        seen = []
+        original = client.send_read_acknowledge
+
+        async def check(entity, max_id=None):
+            seen.append(len(stored(factory)))     # read from another session: only committed rows count
+            await original(entity, max_id=max_id)
+
+        client.send_read_acknowledge = check
+        run(tg.scan(client, factory))
+        assert seen == [2]
+
+    def test_nothing_unread_means_nothing_to_mark(self, factory):
+        add_group(factory)
+        client = FakeClient({-1001: [msg(1)]}, [dialog(-1001, unread=0)])
+        assert run(tg.scan(client, factory)).marked_read == 0 and client.acks == []
+
+    def test_a_private_chat_is_never_marked(self, factory):
+        add_group(factory, 42, "Some person")
+        person = dialog(42, "Some person", group=False, channel=False)
+        client = FakeClient({42: [msg(1)]}, [person])
+        run(tg.scan(client, factory))
+        assert client.acks == []
+
+    def test_it_can_be_turned_off(self, factory, monkeypatch):
+        add_group(factory)
+        client = FakeClient({-1001: [msg(1)]})
+        monkeypatch.setenv("TG_MARK_READ", "0")
+        assert run(tg.scan(client, factory)).new == 1 and client.acks == []
+        # switched on later: what was stored while it was off is marked at the next scan
+        assert run(tg.scan(client, factory, mark_read=True)).marked_read == 1 and client.acks == [(-1001, 1)]
+
+    def test_never_marks_up_to_message_zero_which_would_mean_everything(self, factory):
+        add_group(factory)
+        client = FakeClient({-1001: []}, [dialog(-1001, unread=5)])   # unread counter, but no messages came back
+        assert run(tg.scan(client, factory)).marked_read == 0 and client.acks == []
+
+    def test_a_failed_group_is_not_marked(self, factory):
+        add_group(factory, -1001, "Broken")
+        client = FakeClient({-1001: RuntimeError("flood wait")})
+        run(tg.scan(client, factory))
+        assert client.acks == []
+
+    def test_a_failed_mark_does_not_fail_the_scan_or_lose_messages(self, factory):
+        add_group(factory)
+        client = FakeClient({-1001: [msg(1)]})
+        client.ack_error = RuntimeError("flood wait")
+        result = run(tg.scan(client, factory))
+        assert result.new == 1 and result.failed == [] and result.marked_read == 0
+        with factory() as s:
+            assert s.get(db.TgGroup, -1001).last_message_id == 1
 
 
 class TestScanTeletype:
@@ -547,6 +615,12 @@ class TestConfig:
         assert tg.max_age_days() == 14
         monkeypatch.setenv("TG_MAX_AGE_DAYS", "x")
         assert tg.max_age_days() == tg.DEFAULT_MAX_AGE_DAYS
+
+    def test_mark_read_is_on_unless_switched_off(self, monkeypatch):
+        assert tg.mark_read_enabled() is True
+        for off in ("0", "false", "No", "off"):
+            monkeypatch.setenv("TG_MARK_READ", off)
+            assert tg.mark_read_enabled() is False
 
     def test_folder_name(self, monkeypatch):
         assert tg.folder_name() == ""

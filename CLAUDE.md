@@ -22,7 +22,8 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
   (is it a vacancy? no CV in the prompt; also reads out title and company) then `TG_SOURCE` (does it fit the CV?, the same
   question as for hh.ru). `run_tg_job()` runs both.
 - `hh/tg.py`: Telethon: adds the groups of the Telegram folder `TG_FOLDER` to `tg_groups`, reads their *unread* messages
-  (nothing is marked read; each message is taken once, older than `TG_MAX_AGE_DAYS` ignored) into `tg_vacancies`, skips short /
+  (each is taken once, older than `TG_MAX_AGE_DAYS` ignored), then marks the group read in Telegram once its messages are
+  stored (groups / channels only, never private chats; `TG_MARK_READ=0` turns it off) into `tg_vacancies`, skips short /
   duplicate texts, takes @handles / emails / phones from the post, and opens teletype.in and telegra.ph description pages linked from
   a post (their text is stored in `linked_text` and shown to both LLM steps). Also finds groups for `/addgroup`.
   `TgSource` opens one connection per operation, one at a time. Session file: `auth/telegram.session`.
@@ -44,7 +45,7 @@ Settings come from `.env` (template: `.env.sample`): `HH_EMAIL`, `AI_BASE_URL`, 
 `OPENAI_MODEL`, `TG_BOT_TOKEN`, `TG_ADMIN_ID`, `REDIS_URL`, `HH_SCAN_INTERVAL_HOURS`,
 `HH_SCAN_PAGES`, `HH_MATCH_LIMIT`, `HH_FIND_CONTACTS`. Optional: `HH_DB_URL`, `CV_PATH`; for Telegram groups
 `TG_API_ID`, `TG_API_HASH` (from my.telegram.org/apps), `TG_FOLDER` (Telegram folder to read, e.g. `Job`), `TG_MAX_AGE_DAYS`
-(ignore unread messages older than this, default 7), `TG_SESSION`.
+(ignore unread messages older than this, default 7), `TG_MARK_READ` (default 1), `TG_SESSION`.
 
 Git-ignored, never commit: `.env`, `auth/` (holds the Telegram session, i.e. full access to the account), `CV.txt`, `vacancies.db`, `hh-login/`.
 

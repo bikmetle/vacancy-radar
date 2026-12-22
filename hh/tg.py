@@ -11,15 +11,18 @@ A bot account cannot read groups it is not a member of, so this logs in as a *us
 * any group added by hand with /addgroup. /delgroup disables one (also a folder one).
 
 Only messages you have not read yet are taken, and each is taken once: a group remembers the id of
-the newest message already read. Nothing is marked as read. Messages older than `TG_MAX_AGE_DAYS`,
-too short to be a vacancy, or whose text was already stored (the same post in another group) are
-skipped. Some posts only tease and keep the description on a teletype.in or telegra.ph page: that page is opened
+the newest message already read. Once a group's messages are safely stored, the group is marked as
+read up to its newest message (`TG_MARK_READ=0` turns that off). Only groups and channels are ever
+marked - private chats are never read or marked. Telegram keeps one "read up to" point per chat, so
+unread messages older than `TG_MAX_AGE_DAYS`, which are ignored, get marked too. Messages too short
+to be a vacancy, or whose text was already stored (the same post in another group) are skipped. Some posts only tease and keep the description on a teletype.in or telegra.ph page: that page is opened
 and its text is stored with the message, so both LLM steps see the whole vacancy.
 
 The LLM steps live in hh/matcher.py; contacts, the cover letter and sending in hh/contacts.py and hh/bot.py.
 
 Settings in .env: TG_API_ID, TG_API_HASH (from https://my.telegram.org/apps), TG_FOLDER (folder name),
-optional TG_SESSION (session file path, default auth/telegram), TG_MAX_AGE_DAYS (default 7).
+optional TG_SESSION (session file path, default auth/telegram), TG_MAX_AGE_DAYS (default 7),
+TG_MARK_READ (default on; 0 = leave messages unread).
 """
 import asyncio
 import hashlib
@@ -69,6 +72,7 @@ class TgScanResult:
     folder_groups: int = 0  # groups in the Telegram folder
     new_groups: int = 0  # of those, added to the database by this scan
     read: int = 0  # unread messages looked at
+    marked_read: int = 0  # groups marked as read in Telegram after their messages were stored
     new: int = 0  # stored as candidate vacancies
     skipped: int = 0  # too short, empty or service messages
     duplicates: int = 0  # text already stored (e.g. the same post in another group)
@@ -84,6 +88,7 @@ class TgScanResult:
             f"{f' ({self.new_groups} new from the folder)' if self.new_groups else ''}, "
             f"{self.read} unread messages read, {self.new} new, {self.duplicates} duplicates, "
             f"{self.skipped} too short or empty. {self.pending_check} waiting to be sorted."
+            f"{f' Marked {self.marked_read} groups as read.' if self.marked_read else ''}"
         )
         if self.failed:
             text += f"\nCould not read: {', '.join(self.failed)}"
@@ -111,6 +116,10 @@ def max_age_days():
         return max(1, int(os.getenv("TG_MAX_AGE_DAYS") or DEFAULT_MAX_AGE_DAYS))
     except ValueError:
         return DEFAULT_MAX_AGE_DAYS
+
+
+def mark_read_enabled():
+    return os.getenv("TG_MARK_READ", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def folder_name():
@@ -309,14 +318,19 @@ async def folder_dialogs(client, name, dialogs):
 
 # --- the scan ---------------------------------------------------------------------
 
-async def scan(client, session_factory=None, folder=None, max_age=None, max_messages=MAX_MESSAGES_PER_GROUP):
+async def scan(client, session_factory=None, folder=None, max_age=None, max_messages=MAX_MESSAGES_PER_GROUP,
+               mark_read=None):
     """Store the unread messages of every enabled group as candidate vacancies; returns a TgScanResult.
+
+    Afterwards each group that had unread messages is marked as read in Telegram (`mark_read`, default
+    from TG_MARK_READ), but only once its messages are committed, and only if it is a group or channel.
 
     `folder` is the Telegram folder whose groups are added to the database first (new ones only:
     groups already there, e.g. disabled with /delgroup, are left as they are).
     """
     session_factory = session_factory or db.Session
     cutoff = db.utcnow() - timedelta(days=max_age or max_age_days())
+    mark_read = mark_read_enabled() if mark_read is None else mark_read
     started = time.monotonic()
     result = TgScanResult()
     dialogs = {d.id: d async for d in client.iter_dialogs()}
@@ -357,6 +371,8 @@ async def scan(client, session_factory=None, folder=None, max_age=None, max_mess
                 group = session.get(db.TgGroup, chat_id)
                 group.last_message_id, group.last_scanned_at = newest or None, db.utcnow()
                 session.commit()
+                if mark_read and newest and dialog.unread_count and (dialog.is_group or dialog.is_channel):
+                    await _mark_read(client, dialog, newest, result)
             except asyncio.CancelledError:
                 session.rollback()
                 raise
@@ -370,6 +386,18 @@ async def scan(client, session_factory=None, folder=None, max_age=None, max_mess
     result.seconds = time.monotonic() - started
     log.info(result.summary())
     return result
+
+
+async def _mark_read(client, dialog, up_to, result):
+    """Mark the chat as read up to message `up_to`. A failure is logged and does not fail the scan:
+    the messages are stored already, and the group's position moves on either way."""
+    try:
+        await client.send_read_acknowledge(dialog.input_entity, max_id=up_to)
+        result.marked_read += 1
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("could not mark %s as read", dialog.name)
 
 
 async def _store_message(session, result, chat_id, title, username, message, posted):
