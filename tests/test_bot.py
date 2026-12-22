@@ -754,3 +754,313 @@ class TestReviewCommand:
     def test_other_users_are_ignored(self, dispatcher, replies):
         run(Chatter(dispatcher).say("/review", user=OTHER))
         assert replies == []
+
+
+# --- Telegram groups ------------------------------------------------------------------
+
+def _add_post(factory, mid, matching=True, sent=False, **over):
+    from hh import db
+
+    fields = {"chat_title": "Python Jobs", "url": f"https://t.me/c/1/{mid}", "sender": "@anna",
+              "posted_at": datetime.datetime(2026, 12, 17, mid % 24),
+              "contacts": {"handles": ["@hr_bob"], "emails": ["hr@acme.io"]}}
+    with factory() as s:
+        db.add_tg_vacancy(s, -1001, mid, f"We hire a Python developer, remote #{mid}", f"h{mid}", **{**fields, **over})
+        if matching is not None:
+            db.set_tg_match(s, s.query(db.TgVacancy).filter_by(message_id=mid).one().id,
+                            matching, "Python and remote fit", 91, "m", "Python dev", "Acme")
+        if sent:
+            db.mark_tg_sent(s, s.query(db.TgVacancy).filter_by(message_id=mid).one().id)
+        s.commit()
+
+
+def _post(**over):
+    from hh import db
+
+    fields = dict(id=1, chat_id=-1001, message_id=1, text="We hire", chat_title="Python Jobs", url="https://t.me/c/1/1",
+                  sender="@anna", contacts={"handles": ["@hr_bob"], "emails": ["hr@acme.io"], "phones": ["+79991234567"]},
+                  title="Python dev", employer_name="Acme", match_score=91, match_reason="fits")
+    return db.TgVacancy(**{**fields, **over})
+
+
+class TestFormatTgMatch:
+    def test_has_title_company_group_reason_post_contacts_and_link(self):
+        text = hhbot.format_tg_match(_post())
+        assert text.splitlines()[:3] == ["Python dev", "Acme", "in Python Jobs"]
+        assert "91/100: fits" in text and "We hire" in text
+        assert "Contacts in the post: @anna, @hr_bob, hr@acme.io, +79991234567" in text
+        assert text.endswith("https://t.me/c/1/1")
+
+    def test_company_contacts_and_letter(self):
+        from hh.contacts import Contacts
+
+        text = hhbot.format_tg_match(_post(), Contacts(website="https://acme.io/", emails=["info@acme.io"]), ("Привет", "Hello"))
+        assert "Company contacts:\nsite: https://acme.io/" in text
+        assert text.index("https://t.me/c/1/1") < text.index("Сопроводительное письмо (RU):\nПривет")
+        assert text.endswith("Cover letter (EN):\nHello")
+
+    def test_missing_fields_leave_no_gaps(self):
+        text = hhbot.format_tg_match(_post(title=None, employer_name=None, chat_title=None, sender=None,
+                                           contacts=None, url=None, match_score=None, match_reason=None))
+        assert text.startswith("Vacancy from Telegram\n\nmatch:") and "\n\n\n" not in text
+        assert "Contacts in the post" not in text
+
+    def test_long_post_is_excerpted_and_whole_message_fits(self):
+        text = hhbot.format_tg_match(_post(text="x" * 9000))
+        assert "..." in text and len(text) <= hhbot.TELEGRAM_TEXT_LIMIT
+
+    def test_letter_that_does_not_fit_is_dropped_whole(self):
+        assert "Cover letter" not in hhbot.format_tg_match(_post(), None, ("а" * 3000, "b" * 3000))
+
+
+class TestSendTgMatches:
+    def test_sends_unsent_matches_and_marks_them(self):
+        factory = _match_factory()
+        _add_post(factory, 1)
+        _add_post(factory, 2)
+        bot = FakeBot()
+        assert run(hhbot.send_tg_matches(bot, ADMIN, factory, pause=0)) == 2
+        assert all(t.startswith("Python dev\nAcme") for _, t in bot.sent)
+        assert run(hhbot.send_tg_matches(bot, ADMIN, factory, pause=0)) == 0   # never twice
+
+    def test_rejected_unjudged_and_sent_are_skipped(self):
+        factory = _match_factory()
+        _add_post(factory, 1, matching=False)
+        _add_post(factory, 2, matching=None)
+        _add_post(factory, 3, sent=True)
+        assert run(hhbot.send_tg_matches(FakeBot(), ADMIN, factory, pause=0)) == 0
+
+    def test_failed_send_leaves_it_for_next_time(self):
+        factory = _match_factory()
+        _add_post(factory, 1)
+        bot = FakeBot(fail_first=True)
+        assert run(hhbot.send_tg_matches(bot, ADMIN, factory, pause=0)) == 0
+        assert run(hhbot.send_tg_matches(bot, ADMIN, factory, pause=0)) == 1
+
+    def test_company_contacts_cover_letter_and_their_failures(self, monkeypatch):
+        from hh import contacts as hhcontacts
+
+        factory = _match_factory()
+        _add_post(factory, 1)
+        monkeypatch.setattr(hhcontacts, "contacts_for_tg_vacancy",
+                            lambda f, vid: hhcontacts.Contacts(website="https://acme.io/"))
+        bot = FakeBot()
+        run(hhbot.send_tg_matches(bot, ADMIN, factory, pause=0, letter_fn=lambda v: ("Привет", "Hello")))
+        assert "site: https://acme.io/" in bot.sent[0][1] and "Hello" in bot.sent[0][1]
+
+        _add_post(factory, 2)
+        monkeypatch.setattr(hhcontacts, "contacts_for_tg_vacancy", lambda f, vid: 1 / 0)
+
+        def boom(v):
+            raise RuntimeError("llm down")
+
+        assert run(hhbot.send_tg_matches(bot, ADMIN, factory, pause=0, letter_fn=boom)) == 1
+        assert "Company contacts" not in bot.sent[1][1] and "Cover letter" not in bot.sent[1][1]
+
+
+class TestScannerWithTelegram:
+    def make(self, async_redis, keys, **kw):
+        bot = RecordingBot()
+        kw.setdefault("scan_fn", lambda: "2 new")
+        return hhbot.Scanner(bot, async_redis, keys, ADMIN, **kw), bot
+
+    def test_telegram_runs_after_hh_with_the_same_steps(self, async_redis, keys):
+        order = []
+
+        async def hh_send():
+            order.append("hh send")
+
+        async def tg_scan():
+            order.append("tg scan")
+            return "5 new"
+
+        async def tg_send():
+            order.append("tg send")
+
+        scanner, bot = self.make(
+            async_redis, keys,
+            scan_fn=lambda: order.append("hh scan") or "2 new",
+            match_fn=lambda: order.append("hh match") or "checked 2",
+            send_fn=hh_send, tg_scan_fn=tg_scan,
+            tg_match_fn=lambda: order.append("tg match") or "checked 5", tg_send_fn=tg_send,
+        )
+        run(scanner.run("Scan"))
+        assert order == ["hh scan", "hh match", "hh send", "tg scan", "tg match", "tg send"]
+        assert [t for _, t in bot.sent] == [
+            "Scan: 2 new", "CV matching: checked 2", "Telegram: 5 new", "Telegram CV matching: checked 5"]
+        assert scanner.running is False
+
+    def test_nothing_changes_without_telegram_steps(self, async_redis, keys):
+        scanner, bot = self.make(async_redis, keys)
+        run(scanner.run("Scan"))
+        assert [t for _, t in bot.sent] == ["Scan: 2 new"]
+
+    def test_silent_when_there_is_nothing_to_report(self, async_redis, keys):
+        async def tg_scan():
+            return ""
+
+        scanner, bot = self.make(async_redis, keys, tg_scan_fn=tg_scan, tg_match_fn=lambda: "")
+        run(scanner.run("Scan"))
+        assert [t for _, t in bot.sent] == ["Scan: 2 new"]
+
+    def test_a_failed_hh_scan_does_not_skip_telegram(self, async_redis, keys):
+        calls = []
+
+        def boom():
+            raise RuntimeError("hh down")
+
+        async def tg_scan():
+            calls.append("tg")
+            return "1 new"
+
+        scanner, bot = self.make(async_redis, keys, scan_fn=boom, tg_scan_fn=tg_scan)
+        run(scanner.run("Scan"))
+        assert calls == ["tg"] and [t for _, t in bot.sent] == ["Scan failed: hh down", "Telegram: 1 new"]
+
+    def test_telegram_failures_are_reported_and_later_steps_still_run(self, async_redis, keys):
+        sent = []
+
+        async def tg_scan():
+            raise RuntimeError("the Telegram account is not logged in")
+
+        def tg_match():
+            raise RuntimeError("OPENAI_KEY is not set in .env")
+
+        async def tg_send():
+            sent.append(1)
+
+        scanner, bot = self.make(async_redis, keys, tg_scan_fn=tg_scan, tg_match_fn=tg_match, tg_send_fn=tg_send)
+        run(scanner.run("Scan"))
+        assert [t for _, t in bot.sent][1:] == [
+            "Telegram scan failed: the Telegram account is not logged in",
+            "Telegram CV matching failed: OPENAI_KEY is not set in .env"]
+        assert sent == [1] and scanner.running is False
+
+    def test_a_telegram_send_failure_does_not_leave_the_scanner_busy(self, async_redis, keys):
+        async def tg_send():
+            raise RuntimeError("telegram down")
+
+        scanner, bot = self.make(async_redis, keys, tg_send_fn=tg_send)
+        run(scanner.run("Scan"))
+        assert scanner.running is False
+
+    def test_no_second_scan_while_the_telegram_part_runs(self, async_redis, keys):
+        async def go():
+            gate = asyncio.Event()
+
+            async def tg_scan():
+                await gate.wait()
+                return ""
+
+            scanner, _ = self.make(async_redis, keys, tg_scan_fn=tg_scan)
+            assert scanner.spawn("Scan") is True
+            await asyncio.sleep(0.05)
+            assert scanner.running is True and scanner.spawn("Scan") is False
+            gate.set()
+            await asyncio.sleep(0.05)
+            assert scanner.running is False
+
+        run(go())
+
+
+class FakeTg:
+    """Stands in for hh.tg.TgSource in the group commands."""
+
+    def __init__(self, found=(), error=None):
+        self.found, self.error, self.queries = list(found), error, []
+
+    async def dialogs(self):
+        if self.error:
+            raise self.error
+        return self.found
+
+    async def add_group(self, query):
+        self.queries.append(query)
+        if self.error:
+            raise self.error
+        return (self.found[0] if len(self.found) == 1 else None), self.found
+
+
+class TestGroupCommands:
+    def make(self, async_redis, keys, tg=None):
+        factory = _match_factory()
+        dp = Dispatcher()
+        dp.include_router(hhbot.build_router(async_redis, keys, ADMIN, tg=tg, session_factory=factory))
+        return Chatter(dp), factory
+
+    def info(self, chat_id=-1001, title="Python Jobs", username=None):
+        from hh.tg import GroupInfo
+
+        return GroupInfo(chat_id, title, username)
+
+    def test_groups_lists_stored_groups(self, async_redis, keys, replies):
+        from hh import db
+
+        chat, factory = self.make(async_redis, keys)
+        run(chat.say("/groups"))
+        assert "No Telegram groups" in replies[0] and "/addgroup" in replies[0]
+        with factory() as s:
+            g, _ = db.upsert_tg_group(s, -1001, "Python Jobs")
+            g.last_scanned_at = datetime.datetime(2026, 12, 17, 9, 30)
+            db.upsert_tg_group(s, -1002, "Remote")
+            s.commit()
+        run(chat.say("/groups"))
+        assert "Python Jobs\n  id -1001, last read 2026-12-17 09:30 UTC" in replies[1]
+        assert "Remote\n  id -1002, not read yet" in replies[1]
+
+    def test_addgroup_stores_the_single_match(self, async_redis, keys, replies):
+        tg = FakeTg([self.info()])
+        chat, factory = self.make(async_redis, keys, tg)
+        run(chat.say("/addgroup python jobs"))
+        assert tg.queries == ["python jobs"] and "Added: Python Jobs (-1001)" in replies[0]
+
+    def test_addgroup_with_several_matches_asks_for_the_id(self, async_redis, keys, replies):
+        tg = FakeTg([self.info(-1001, "Jobs A"), self.info(-1002, "Jobs B", "jobsb")])
+        chat, _ = self.make(async_redis, keys, tg)
+        run(chat.say("/addgroup jobs"))
+        assert "2 match" in replies[0] and "Jobs A: -1001" in replies[0] and "Jobs B: -1002 (@jobsb)" in replies[0]
+
+    def test_addgroup_without_a_match(self, async_redis, keys, replies):
+        chat, _ = self.make(async_redis, keys, FakeTg())
+        run(chat.say("/addgroup nothing"))
+        assert "No group or channel" in replies[0]
+
+    def test_addgroup_alone_lists_the_accounts_groups(self, async_redis, keys, replies):
+        chat, _ = self.make(async_redis, keys, FakeTg([self.info()]))
+        run(chat.say("/addgroup"))
+        assert "Python Jobs: -1001" in replies[0]
+        chat, _ = self.make(async_redis, keys, FakeTg())
+        run(chat.say("/addgroup"))
+        assert "no groups" in replies[1]
+
+    def test_addgroup_errors_are_shown(self, async_redis, keys, replies):
+        chat, _ = self.make(async_redis, keys, FakeTg(error=RuntimeError("not logged in")))
+        run(chat.say("/addgroup jobs"))
+        assert replies[0] == "Could not look that up: not logged in"
+
+    def test_addgroup_without_telegram_set_up(self, async_redis, keys, replies):
+        chat, _ = self.make(async_redis, keys, None)
+        run(chat.say("/addgroup jobs"))
+        assert "TG_API_ID" in replies[0] and "tg-login" in replies[0]
+
+    def test_delgroup(self, async_redis, keys, replies):
+        from hh import db
+
+        chat, factory = self.make(async_redis, keys)
+        with factory() as s:
+            db.upsert_tg_group(s, -1001, "Python Jobs")
+            s.commit()
+        run(chat.say("/delgroup -1001"))
+        run(chat.say("/delgroup -1001"))
+        run(chat.say("/delgroup"))
+        run(chat.say("/delgroup jobs"))
+        assert replies[0].startswith("Removed") and replies[1].startswith("No such group")
+        assert replies[2].startswith("Usage") and replies[3].startswith("Usage")
+        with factory() as s:
+            assert db.tg_groups(s) == []
+
+    def test_strangers_are_ignored(self, async_redis, keys, replies):
+        chat, _ = self.make(async_redis, keys, FakeTg([self.info()]))
+        for command in ("/groups", "/addgroup x", "/delgroup 1"):
+            run(chat.say(command, user=OTHER))
+        assert replies == []

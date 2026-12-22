@@ -284,15 +284,11 @@ def employer_key(vacancy):
     return f"name:{(vacancy.employer_name or '').strip().lower()}" if vacancy.employer_name else None
 
 
-def contacts_for_vacancy(session_factory, vacancy_id, get=None):
-    """Contacts of the vacancy's company, from the cache or searched now (blocking). None if disabled."""
-    if not enabled():
+def contacts_for_company(session_factory, key, name, get=None):
+    """Contacts of the company `name`, from the cache (under `key`) or searched now (blocking). None if disabled."""
+    if not enabled() or not key or not name:
         return None
     with session_factory() as session:
-        vacancy = session.get(db.Vacancy, int(vacancy_id))
-        key, name = (employer_key(vacancy), vacancy.employer_name) if vacancy else (None, None)
-        if not key or not name:
-            return None
         cached = db.get_company_contacts(session, key)
         if cached is not None:
             age = db.utcnow() - cached.searched_at
@@ -304,3 +300,23 @@ def contacts_for_vacancy(session_factory, vacancy_id, get=None):
         db.save_company_contacts(session, key, name, asdict(contacts) if contacts else None)
         session.commit()
     return contacts
+
+
+def contacts_for_vacancy(session_factory, vacancy_id, get=None):
+    """Contacts of the vacancy's company, from the cache or searched now (blocking). None if disabled."""
+    if not enabled():
+        return None
+    with session_factory() as session:
+        vacancy = session.get(db.Vacancy, int(vacancy_id))
+        key, name = (employer_key(vacancy), vacancy.employer_name) if vacancy else (None, None)
+    return contacts_for_company(session_factory, key, name, get)
+
+
+def contacts_for_tg_vacancy(session_factory, vacancy_id, get=None):
+    """Same for a Telegram vacancy; the company name is the one the LLM read from the post (None if it named none)."""
+    if not enabled():
+        return None
+    with session_factory() as session:
+        vacancy = session.get(db.TgVacancy, int(vacancy_id))
+        name = (vacancy.employer_name or "").strip() if vacancy else ""
+    return contacts_for_company(session_factory, f"name:{name.lower()}", name, get) if name else None

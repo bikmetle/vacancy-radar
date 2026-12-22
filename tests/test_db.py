@@ -155,3 +155,61 @@ def test_rejected_page_without_publication_date_uses_first_seen(session):
     page, left = db.rejected_page(session)
     assert [v.id for v in page] == [1] and left == 0
     assert db.rejected_page(session, after=db.review_position(page[0]))[0] == []
+
+
+class TestTelegramTables:
+    def post(self, session, mid, chat=-1001, text="t", digest=None, **over):
+        return db.add_tg_vacancy(session, chat, mid, text, digest or f"h{mid}", posted_at=datetime(2026, 12, 17, mid), **over)
+
+    def test_groups_are_added_once_and_re_adding_refreshes_and_re_enables(self, session):
+        g, created = db.upsert_tg_group(session, -1001, "Jobs", None)
+        assert created and g.enabled and g.last_message_id is None
+        g.enabled, g.last_message_id = False, 50
+        g, created = db.upsert_tg_group(session, -1001, "Jobs renamed", "jobs")
+        assert not created and g.enabled and g.title == "Jobs renamed" and g.last_message_id == 50
+
+    def test_big_chat_ids_fit(self, session):
+        db.upsert_tg_group(session, -1002345678901, "Big")
+        session.commit()
+        assert db.tg_groups(session)[0].chat_id == -1002345678901
+
+    def test_removing_a_group_keeps_its_vacancies(self, session):
+        db.upsert_tg_group(session, -1001, "Jobs")
+        self.post(session, 1)
+        assert db.remove_tg_group(session, -1001) is True
+        assert db.remove_tg_group(session, -1001) is False
+        assert db.tg_groups(session) == [] and session.query(db.TgVacancy).count() == 1
+
+    def test_enabled_only(self, session):
+        db.upsert_tg_group(session, -1, "a")
+        db.upsert_tg_group(session, -2, "b")[0].enabled = False
+        assert [g.chat_id for g in db.tg_groups(session, enabled_only=True)] == [-1]
+        assert len(db.tg_groups(session)) == 2
+
+    def test_a_message_is_stored_once(self, session):
+        assert self.post(session, 1) is not None
+        assert self.post(session, 1, digest="other") is None
+        assert self.post(session, 1, chat=-1002) is not None   # same id in another chat is another message
+
+    def test_text_known(self, session):
+        self.post(session, 1, digest="abc")
+        assert db.tg_text_known(session, "abc") and not db.tg_text_known(session, "zzz")
+
+    def test_pipeline_pending_match_then_unsent_then_sent(self, session):
+        for i in (1, 2, 3):
+            self.post(session, i)
+        assert [v.message_id for v in db.pending_tg_match(session)] == [3, 2, 1]
+        assert [v.message_id for v in db.pending_tg_match(session, 2)] == [3, 2]
+        v = db.set_tg_match(session, db.pending_tg_match(session)[1].id, True, "fits", 90, "m", "Python dev", "Acme")
+        assert (v.title, v.employer_name, v.is_matching, v.match_score, v.matched_by) == ("Python dev", "Acme", True, 90, "m")
+        db.set_tg_match(session, db.pending_tg_match(session)[0].id, False, "no", 10, "m")
+        assert len(db.pending_tg_match(session)) == 1
+        assert [x.id for x in db.unsent_tg_matches(session)] == [v.id]
+        db.mark_tg_sent(session, v.id)
+        assert db.unsent_tg_matches(session) == [] and session.get(db.TgVacancy, v.id).sent_to_tg_at
+
+    def test_unknown_vacancy_raises(self, session):
+        with pytest.raises(KeyError):
+            db.set_tg_match(session, 99, True)
+        with pytest.raises(KeyError):
+            db.mark_tg_sent(session, 99)

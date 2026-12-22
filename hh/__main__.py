@@ -2,6 +2,7 @@
     python -m hh login [--out DIR] [--terminal]   log in; the code is asked through Telegram
                                                   when REDIS_URL is set, else on the terminal
     python -m hh bot                              run the Telegram bot
+    python -m hh tg-login                         log the Telegram account in (Telethon), to read groups
 """
 import argparse
 import sys
@@ -16,6 +17,7 @@ def main():
     p.add_argument("--out", default=DEFAULT_AUTH_DIR, help="output dir (default: ./auth)")
     p.add_argument("--terminal", action="store_true", help="ask for the code on the terminal, not via Telegram")
     sub.add_parser("bot", help="run the Telegram bot (relays login codes from the admin)")
+    sub.add_parser("tg-login", help="log in the Telegram account that reads the vacancy groups (asks on the terminal)")
     args = ap.parse_args()
 
     if args.command == "bot":
@@ -24,6 +26,23 @@ def main():
         try:
             bot.main()
         except bot.ConfigError as e:
+            sys.exit(f"error: {e}")
+        except KeyboardInterrupt:
+            pass
+        return
+
+    if args.command == "tg-login":
+        import asyncio
+
+        from dotenv import load_dotenv
+
+        from . import tg
+        from .auth import PROJECT_ROOT
+
+        load_dotenv(PROJECT_ROOT / ".env")
+        try:
+            asyncio.run(tg.login())
+        except tg.TgConfigError as e:
             sys.exit(f"error: {e}")
         except KeyboardInterrupt:
             pass

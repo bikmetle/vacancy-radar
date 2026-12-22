@@ -190,3 +190,37 @@ class TestInMessage:
         v = self.vacancy(factory)
         assert "Company contacts: nothing found online" in hhbot.format_match(v, contacts.Contacts())
         assert "Company contacts" not in hhbot.format_match(v, None)
+
+
+class TestForTelegramVacancy:
+    def add_post(self, factory, company):
+        with factory() as s:
+            v = db.add_tg_vacancy(s, -1001, 1, "text", "h1")
+            v.employer_name = company
+            s.commit()
+
+    def test_searches_by_the_company_name_the_llm_read(self, factory):
+        self.add_post(factory, "ООО Ромашка Софт")
+        found = contacts.contacts_for_tg_vacancy(factory, 1, fake_web(WEB))
+        assert found.website and found.emails
+        with factory() as s:
+            assert db.get_company_contacts(s, "name:ооо ромашка софт") is not None
+
+    def test_no_company_means_no_search(self, factory):
+        self.add_post(factory, None)
+        get = fake_web(WEB)
+        assert contacts.contacts_for_tg_vacancy(factory, 1, get) is None and get.calls == []
+
+    def test_disabled(self, factory, monkeypatch):
+        self.add_post(factory, "Acme")
+        monkeypatch.setenv("HH_FIND_CONTACTS", "0")
+        assert contacts.contacts_for_tg_vacancy(factory, 1) is None
+
+    def test_cache_is_shared_with_an_hh_vacancy_of_the_same_name(self, factory):
+        add(factory, 1, employer_id=None)         # hh vacancy without an employer id is cached by name
+        get = fake_web(WEB)
+        contacts.contacts_for_vacancy(factory, 1, get)
+        n = len(get.calls)
+        self.add_post(factory, "ООО Ромашка Софт")
+        contacts.contacts_for_tg_vacancy(factory, 1, get)
+        assert len(get.calls) == n

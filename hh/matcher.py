@@ -14,6 +14,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from . import db
 from .auth import PROJECT_ROOT
@@ -61,6 +62,30 @@ Answer with one JSON object and nothing else, the same letter in two languages:
 """
 
 
+TG_SYSTEM_PROMPT = """\
+You screen messages from Telegram job groups for one candidate. Most messages are not \
+vacancies (chatter, questions, résumés of people looking for work, ads); first decide that, \
+then decide whether the candidate should apply, judging only from the CV below and the \
+message. Do not invent facts about either of them.
+
+A message is a VACANCY when an employer or recruiter offers a job. It MATCHES when the \
+candidate meets its core requirements: the main language / stack, the seniority and years of \
+experience (a modest gap is fine, a large one is not), and the location and work format the CV \
+allows (check citizenship / work-authorisation and relocation requirements too). It does NOT \
+match when the role is mainly in a different stack or field, needs core skills the CV lacks, \
+is much more junior or senior, or cannot be done from where the candidate is or is willing \
+to be.
+
+Answer with one JSON object and nothing else:
+{"is_vacancy": true or false, "is_matching": true or false (false for anything that is not \
+a vacancy), "score": integer 0-100 (how well it fits), "title": "the job title, short", \
+"company": "the hiring company's name, or an empty string if the message does not name one", \
+"reason": "one to three short sentences naming the deciding factors"}
+
+=== CV ===
+"""
+
+
 class MatchConfigError(Exception):
     """Something needed for matching is missing (CV file, API key, ...)."""
 
@@ -70,6 +95,8 @@ class Verdict:
     is_matching: bool
     score: int | None
     reason: str
+    title: str = ""  # Telegram posts only: what the LLM read out of the free text
+    company: str = ""
 
 
 @dataclass
@@ -188,6 +215,26 @@ def parse_verdict(text):
     return Verdict(flag, score, reason)
 
 
+def describe_post(v):
+    """A Telegram message as plain text for the model."""
+    text = (v.text or "").strip()
+    if len(text) > DESCRIPTION_LIMIT:
+        text = text[:DESCRIPTION_LIMIT] + " [...]"
+    return "\n".join((f"Group: {v.chat_title or '-'}", f"Posted by: {v.sender or '-'}", "", "Message:", text))
+
+
+def parse_post_verdict(text):
+    """Verdict for a Telegram post: `parse_verdict` plus is_vacancy, title and company."""
+    verdict = parse_verdict(text)
+    data = json.loads(text[text.find("{"):text.rfind("}") + 1])
+    verdict.title = str(data.get("title") or "").strip()[:200]
+    verdict.company = str(data.get("company") or "").strip()[:200]
+    if data.get("is_vacancy") in (False, "false", "no"):
+        verdict.is_matching = False
+        verdict.reason = ("Not a vacancy. " + verdict.reason).strip()
+    return verdict
+
+
 async def evaluate(client, model, cv, vacancy):
     """Ask the model about one vacancy. Raises on API errors or an unusable answer."""
     response = await client.chat.completions.create(
@@ -198,6 +245,18 @@ async def evaluate(client, model, cv, vacancy):
         ],
     )
     return parse_verdict(response.choices[0].message.content or "")
+
+
+async def evaluate_post(client, model, cv, post):
+    """Ask the model about one Telegram message: is it a vacancy, and does it fit the CV?"""
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": TG_SYSTEM_PROMPT + cv},
+            {"role": "user", "content": describe_post(post)},
+        ],
+    )
+    return parse_post_verdict(response.choices[0].message.content or "")
 
 
 def parse_cover_letter(text):
@@ -215,34 +274,64 @@ def parse_cover_letter(text):
     return ru, en
 
 
-async def write_cover_letter(client, model, cv, vacancy):
-    """Short cover letter for one vacancy, as (russian, english). Raises on API errors."""
+async def write_cover_letter(client, model, cv, vacancy, describe=describe_vacancy):
+    """Short cover letter for one vacancy, as (russian, english). Raises on API errors.
+
+    `describe` turns the vacancy into text for the model (`describe_post` for Telegram messages).
+    """
     response = await client.chat.completions.create(
         model=model,
         messages=[
             {"role": "system", "content": COVER_LETTER_PROMPT + cv},
-            {"role": "user", "content": describe_vacancy(vacancy)},
+            {"role": "user", "content": describe(vacancy)},
         ],
     )
     return parse_cover_letter(response.choices[0].message.content or "")
 
 
-def cover_letter_for(vacancy):
+def cover_letter_for(vacancy, describe=describe_vacancy):
     """Blocking: the cover letter for `vacancy`, configured from .env like run_job()."""
     cv = load_cv()
     model = os.getenv("OPENAI_MODEL") or DEFAULT_MODEL
 
     async def go():
-        return await write_cover_letter(make_client(), model, cv, vacancy)
+        return await write_cover_letter(make_client(), model, cv, vacancy, describe)
 
     return asyncio.run(go())
 
 
-async def _match_pending(client, model, cv, session_factory, limit, max_failures, concurrency):
+def cover_letter_for_post(post):
+    """Blocking: the cover letter for a Telegram message."""
+    return cover_letter_for(post, describe_post)
+
+
+@dataclass(frozen=True)
+class Source:
+    """Where vacancies to judge come from and where verdicts go: hh.ru rows or Telegram messages."""
+    pending: Callable      # (session, limit) -> items without a verdict, newest first
+    evaluate: Callable     # async (client, model, cv, item) -> Verdict
+    store: Callable        # (session, item, verdict, model) -> None
+
+
+def _store_hh(session, vacancy, verdict, model):
+    db.set_match(session, vacancy.id, verdict.is_matching,
+                 reason=verdict.reason, score=verdict.score, model=model)
+
+
+def _store_tg(session, post, verdict, model):
+    db.set_tg_match(session, post.id, verdict.is_matching, reason=verdict.reason, score=verdict.score,
+                    model=model, title=verdict.title, employer_name=verdict.company)
+
+
+HH_SOURCE = Source(db.pending_match, evaluate, _store_hh)
+TG_SOURCE = Source(db.pending_tg_match, evaluate_post, _store_tg)
+
+
+async def _match_pending(client, model, cv, session_factory, limit, max_failures, concurrency, source):
     result = MatchResult()
 
     with session_factory() as session:
-        pending = db.pending_match(session, limit)
+        pending = source.pending(session, limit)
         gate = asyncio.Semaphore(max(1, concurrency))
         in_a_row = 0
 
@@ -252,7 +341,7 @@ async def _match_pending(client, model, cv, session_factory, limit, max_failures
                 if result.aborted:  # the endpoint is dead: do not start new requests
                     return
                 try:
-                    verdict = await evaluate(client, model, cv, vacancy)
+                    verdict = await source.evaluate(client, model, cv, vacancy)
                 except Exception as e:
                     result.failed += 1
                     in_a_row += 1
@@ -264,8 +353,7 @@ async def _match_pending(client, model, cv, session_factory, limit, max_failures
             # Back on the event loop thread with no await below, so the shared session is
             # never used by two vacancies at once.
             try:
-                db.set_match(session, vacancy.id, verdict.is_matching,
-                             reason=verdict.reason, score=verdict.score, model=model)
+                source.store(session, vacancy, verdict, model)
                 session.commit()
             except Exception as e:
                 session.rollback()
@@ -279,33 +367,37 @@ async def _match_pending(client, model, cv, session_factory, limit, max_failures
             result.matched += verdict.is_matching
 
         await asyncio.gather(*(judge(v) for v in pending))
-        result.remaining = len(db.pending_match(session))
+        result.remaining = len(source.pending(session))
 
     log.info(result.summary())
     return result
 
 
 def match_pending(client, model, cv, session_factory=None, limit=DEFAULT_LIMIT,
-                  max_failures=MAX_CONSECUTIVE_FAILURES, concurrency=CONCURRENCY):
+                  max_failures=MAX_CONSECUTIVE_FAILURES, concurrency=CONCURRENCY, source=None):
     """Judge vacancies that have no verdict yet and store the verdicts. Returns a MatchResult.
+
+    `source` picks what is judged: hh.ru vacancies (default) or `TG_SOURCE`, Telegram messages.
 
     Blocking (runs its own event loop; the bot calls it from a worker thread). Up to
     `concurrency` requests are in flight at once.
     """
     return asyncio.run(_match_pending(client, model, cv, session_factory or db.Session,
-                                      limit, max_failures, concurrency))
+                                      limit, max_failures, concurrency, source or HH_SOURCE))
 
 
-def run_job(limit=None):
-    """The job used by the bot.
+def run_job(limit=None, source=None):
+    """The job used by the bot (`source=TG_SOURCE` for Telegram messages).
 
     The CV is loaded first, so a missing CV.txt is reported on the very first run instead of
     only once there are vacancies to check. The API key is needed only when there is work.
     """
+    source = source or HH_SOURCE
     cv = load_cv()
     db.init_db()
     with db.Session() as session:
-        if not db.pending_match(session, 1):
+        if not source.pending(session, 1):
             return MatchResult()
     limit = limit or int(os.getenv("HH_MATCH_LIMIT") or DEFAULT_LIMIT)
-    return match_pending(make_client(), os.getenv("OPENAI_MODEL") or DEFAULT_MODEL, cv, limit=limit)
+    return match_pending(make_client(), os.getenv("OPENAI_MODEL") or DEFAULT_MODEL, cv, limit=limit,
+                         source=source)
