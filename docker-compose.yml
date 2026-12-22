@@ -1,6 +1,9 @@
 services:
   bot:
-    build: .
+    build:
+      context: .
+      args:
+        APP_UID: ${APP_UID:-1000}   # uid of the host user owning ./auth (`id -u`)
     restart: unless-stopped
     env_file: .env
     environment:

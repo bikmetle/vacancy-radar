@@ -32,7 +32,7 @@ Git-ignored, never commit: `.env`, `auth/`, `CV.txt`, `vacancies.db`, `hh-login/
 ## Run
 
 - Local: `python -m hh bot` (needs Redis at `REDIS_URL`).
-- Docker: `docker compose up -d --build`. Compose runs the bot plus Redis, mounts `./auth` and `./CV.txt`,
+- Docker: `docker compose up -d --build` (set `APP_UID=$(id -u)` in `.env` if your host uid is not 1000). Compose runs the bot plus Redis, mounts `./auth` and `./CV.txt`,
   keeps the DB in the `data` volume, and overrides `REDIS_URL` / `HH_DB_URL`.
   Inside a container `AI_BASE_URL` must not be `127.0.0.1`; use `http://host.docker.internal:<port>/v1`.
 - Tests: `pytest`.
@@ -42,3 +42,6 @@ Git-ignored, never commit: `.env`, `auth/`, `CV.txt`, `vacancies.db`, `hh-login/
 - Connect with `ssh hostkey`.
 - If sudo is needed, the password is `SUDO_PASSWORD` in the local `.env`. Read it from there; never
   write it into files, commits, or logs.
+- Deployed at `~/vacancy-radar` on the VPS (git clone of `dev`, over https). `.env`, `auth/` and `CV.txt` are
+  copied there by hand (scp), with `SUDO_PASSWORD` stripped from the VPS `.env`. VPS host uid is 1003, so the
+  VPS `.env` sets `APP_UID=1003`. Update with `git pull && docker compose up -d --build`.

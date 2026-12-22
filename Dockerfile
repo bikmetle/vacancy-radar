@@ -11,8 +11,9 @@ RUN pip install -r requirements.txt
 
 COPY hh ./hh
 
-# uid 1000 matches the usual host user, so the bind-mounted auth/ stays writable.
-RUN useradd --uid 1000 --create-home app && mkdir /data && chown app /data
+# The uid should match the host user that owns the bind-mounted auth/ (set APP_UID in .env).
+ARG APP_UID=1000
+RUN useradd --uid ${APP_UID} --create-home app && mkdir /data && chown app /data
 USER app
 
 CMD ["python", "-m", "hh", "bot"]
