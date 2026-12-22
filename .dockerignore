@@ -1,0 +1,16 @@
+.git
+.venv
+.env
+.vscode
+.agents
+.codex
+.local
+.pytest_cache
+__pycache__
+auth
+hh-login
+CV.txt
+vacancies.db
+tests
+test.py
+auto-apply.py

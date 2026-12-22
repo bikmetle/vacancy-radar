@@ -1,0 +1,28 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # override the localhost values from .env, which point inside the container
+      REDIS_URL: redis://redis:6379/0
+      HH_DB_URL: sqlite:////data/vacancies.db
+    volumes:
+      - ./auth:/app/auth          # hh.ru cookies/headers (created by the login)
+      - ./CV.txt:/app/CV.txt:ro
+      - data:/data                # vacancies.db
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # reach an AI proxy running on the host
+    depends_on:
+      - redis
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis:/data
+
+volumes:
+  data:
+  redis:
