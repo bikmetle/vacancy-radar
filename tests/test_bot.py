@@ -1028,6 +1028,13 @@ class TestGroupCommands:
         run(chat.say("/addgroup python jobs"))
         assert tg.queries == ["python jobs"] and "Added: Python Jobs (-1001)" in replies[0]
 
+    def test_addgroup_of_a_bot_chat_says_it_is_never_marked_read(self, async_redis, keys, replies):
+        from hh.tg import GroupInfo
+
+        chat, _ = self.make(async_redis, keys, FakeTg([GroupInfo(1185216597, "getmatch: бот с IT-вакансиями", None, is_bot=True)]))
+        run(chat.say("/addgroup getmatch"))
+        assert "Added: getmatch: бот с IT-вакансиями (1185216597)" in replies[0] and "never marked as read" in replies[0]
+
     def test_addgroup_with_several_matches_asks_for_the_id(self, async_redis, keys, replies):
         tg = FakeTg([self.info(-1001, "Jobs A"), self.info(-1002, "Jobs B", "jobsb")])
         chat, _ = self.make(async_redis, keys, tg)

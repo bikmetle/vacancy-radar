@@ -4,16 +4,17 @@
         ->  step 1: is it a vacancy?  ->  step 2: does it fit the CV?  ->  contacts, cover letter, bot
 
 A bot account cannot read groups it is not a member of, so this logs in as a *user*
-(`python -m hh tg-setup`, once; the session is saved in `auth/`). Which groups are searched:
+(`python -m hh tg-setup`, once; the session is saved in `auth/`). Which chats are searched:
 
 * every group / channel in the Telegram folder named by `TG_FOLDER` (e.g. "Job"), added to the
   database automatically, and
-* any group added by hand with /addgroup. /delgroup disables one (also a folder one).
+* any group, channel or *bot chat* added by hand with /addgroup (e.g. a vacancy bot whose digests
+  you receive). /delgroup disables one (also a folder one). Chats with people are never read.
 
 Only messages you have not read yet are taken, and each is taken once: a group remembers the id of
 the newest message already read. Once a group's messages are safely stored, the group is marked as
 read up to its newest message (`TG_MARK_READ=0` turns that off). Only groups and channels are ever
-marked - private chats are never read or marked. Telegram keeps one "read up to" point per chat, so
+marked - a bot chat is read but never marked, and chats with people are not touched. Telegram keeps one "read up to" point per chat, so
 unread messages older than `TG_MAX_AGE_DAYS`, which are ignored, get marked too. Messages too short
 to be a vacancy, or whose text was already stored (the same post in another group) are skipped. Some posts only tease and keep the description on a teletype.in or telegra.ph page: that page is opened
 and its text is stored with the message, so both LLM steps see the whole vacancy.
@@ -64,6 +65,7 @@ class GroupInfo:
     chat_id: int  # Telethon "marked" id, e.g. -1001234567890 for a supergroup / channel
     title: str
     username: str | None = None
+    is_bot: bool = False  # a chat with a bot: read like a group, but never marked as read
 
 
 @dataclass
@@ -182,8 +184,11 @@ def post_contacts(text, urls=()):
 
 
 def _entity_urls(message):
-    """Addresses hidden behind link text (`[apply](https://...)`)."""
-    return [e.url for e in (getattr(message, "entities", None) or []) if getattr(e, "url", None)]
+    """Addresses hidden behind link text (`[apply](https://...)`) or under the message's link buttons."""
+    urls = [e.url for e in (getattr(message, "entities", None) or []) if getattr(e, "url", None)]
+    for row in getattr(message, "buttons", None) or []:
+        urls += [b.url for b in row if getattr(b, "url", None)]
+    return urls
 
 
 def description_links(text, urls=()):
@@ -238,32 +243,44 @@ def _is_group_dialog(dialog):
     return bool(dialog.is_group or dialog.is_channel)
 
 
+def _is_bot_dialog(dialog):
+    """A private chat with a bot (a person's chat is not: those are never read)."""
+    return bool(getattr(dialog, "is_user", False) and getattr(dialog.entity, "bot", False))
+
+
 def _info(entity, chat_id):
     return GroupInfo(chat_id, getattr(entity, "title", None) or str(chat_id), getattr(entity, "username", None))
 
 
-async def list_dialogs(client, limit=MAX_LISTED):
-    """The account's groups and channels, as GroupInfo."""
+def _dialog_info(dialog):
+    if _is_bot_dialog(dialog):
+        return GroupInfo(dialog.id, dialog.name or str(dialog.id), None, is_bot=True)  # no t.me links into a private chat
+    return _info(dialog.entity, dialog.id)
+
+
+async def list_dialogs(client, limit=MAX_LISTED, bots=False):
+    """The account's groups and channels (and, with `bots`, its chats with bots), as GroupInfo."""
     out = []
     async for dialog in client.iter_dialogs():
-        if _is_group_dialog(dialog):
-            out.append(_info(dialog.entity, dialog.id))
+        if _is_group_dialog(dialog) or (bots and _is_bot_dialog(dialog)):
+            out.append(_dialog_info(dialog))
             if len(out) >= limit:
                 break
     return out
 
 
 async def find_groups(client, query):
-    """Groups / channels the account is in that match `query`: a chat id, an @username or t.me link, or part of the title."""
+    """Groups / channels / bot chats the account has that match `query`: a chat id, an @username or t.me link, or
+    part of the title. Chats with people are never found."""
     query = query.strip()
     if re.fullmatch(r"-?\d+", query):
         wanted = {int(query), int(f"-100{query.lstrip('-')}"), -abs(int(query))}
-        return [g for g in await list_dialogs(client, limit=10_000) if g.chat_id in wanted]
+        return [g for g in await list_dialogs(client, limit=10_000, bots=True) if g.chat_id in wanted]
 
     explicit = bool(re.match(r"@|(?:https?://)?(?:t|telegram)\.me/", query))  # @name or a link: not a title
     if not explicit:
         needle = query.lower()
-        found = [g for g in await list_dialogs(client, limit=10_000) if needle in g.title.lower()]
+        found = [g for g in await list_dialogs(client, limit=10_000, bots=True) if needle in g.title.lower()]
         if found:
             return found
 

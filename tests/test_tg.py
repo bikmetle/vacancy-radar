@@ -21,9 +21,13 @@ def msg(mid, text=LONG, age_days=0, sender=None, action=None, entities=None, out
                            sender=sender, action=action, entities=entities, out=out)
 
 
-def dialog(chat_id, name="Jobs", group=True, channel=True, unread=10, read_max=0, username=None):
+def dialog(chat_id, name="Jobs", group=True, channel=True, unread=10, read_max=0, username=None, bot=None):
+    """A group / channel; `bot=True` is a chat with a bot, `bot=False` a chat with a person."""
+    if bot is not None:
+        group = channel = False
     return SimpleNamespace(
-        id=chat_id, name=name, is_group=group, is_channel=channel, entity=SimpleNamespace(title=name, username=username),
+        id=chat_id, name=name, is_group=group, is_channel=channel, is_user=bot is not None,
+        entity=SimpleNamespace(title=name, username=username, bot=bool(bot)),
         input_entity=chat_id, dialog=SimpleNamespace(read_inbox_max_id=read_max), unread_count=unread)
 
 
@@ -479,6 +483,42 @@ class TestFindGroups:
     def test_private_chats_are_never_groups(self, client):
         assert run(tg.find_groups(client, "person")) == []
         assert [g.title for g in run(tg.list_dialogs(client))] == ["Python Jobs", "Remote Jobs", "Cooking"]
+
+
+class TestBotChats:
+    GETMATCH = 1185216597
+
+    def dialogs(self):
+        return [dialog(-1001, "Python Jobs"), dialog(self.GETMATCH, "getmatch: бот с IT-вакансиями", bot=True, username="getmatch_bot"),
+                dialog(42, "Anna Recruiter", bot=False)]
+
+    def test_a_bot_chat_is_found_by_title_or_id_a_person_never(self):
+        client = FakeClient(dialogs=self.dialogs())
+        (g,) = run(tg.find_groups(client, "getmatch"))
+        assert (g.chat_id, g.title, g.is_bot, g.username) == (self.GETMATCH, "getmatch: бот с IT-вакансиями", True, None)
+        assert [x.chat_id for x in run(tg.find_groups(client, str(self.GETMATCH)))] == [self.GETMATCH]
+        assert run(tg.find_groups(client, "anna")) == [] and run(tg.find_groups(client, "42")) == []
+
+    def test_the_plain_listing_stays_groups_only(self):
+        assert [g.chat_id for g in run(tg.list_dialogs(FakeClient(dialogs=self.dialogs())))] == [-1001]
+
+    def test_a_bot_chat_is_read_but_never_marked_read_and_gets_no_link(self, factory):
+        add_group(factory, self.GETMATCH, "getmatch", None)
+        digest = "Senior Python Engineer [Remote] @ Acme, from 4000 $ gross. Stack: Python, Docker. Tasks: build APIs."
+        button = SimpleNamespace(url="https://getmatch.ru/vacancies/1")
+        message = msg(5, digest)
+        message.buttons = [[button, SimpleNamespace(url=None)]]
+        client = FakeClient({self.GETMATCH: [message]}, [self.dialogs()[1]])
+        result = run(tg.scan(client, factory))
+        assert (result.new, result.marked_read, client.acks) == (1, 0, [])
+        (v,) = stored(factory)
+        assert v.url is None and v.sender is None and v.contacts["links"] == ["https://getmatch.ru/vacancies/1"]
+
+    def test_link_buttons_count_as_hidden_links(self):
+        m = msg(1)
+        m.buttons = [[SimpleNamespace(url="https://a.example/x")], [SimpleNamespace(url="https://b.example/y")]]
+        assert tg._entity_urls(m) == ["https://a.example/x", "https://b.example/y"]
+        assert tg._entity_urls(msg(2)) == []
 
 
 class TestFindGroupsByName:

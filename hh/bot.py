@@ -550,7 +550,8 @@ def build_router(r, keys, admin_id, scanner=None, tg=None, session_factory=None)
             await message.reply(f"Could not look that up: {e}")
             return
         if added:
-            await message.reply(f"Added: {added.title} ({added.chat_id}). It is read on the next /check.")
+            note = " It is a bot chat: its messages are read, but never marked as read." if added.is_bot else ""
+            await message.reply(f"Added: {added.title} ({added.chat_id}). It is read on the next /check.{note}")
         elif not found:
             await message.reply("No group or channel of your account matches that. Try /addgroup alone to see them.")
         else:

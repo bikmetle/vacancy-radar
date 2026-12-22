@@ -25,7 +25,7 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
   (each is taken once, older than `TG_MAX_AGE_DAYS` ignored), then marks the group read in Telegram once its messages are
   stored (groups / channels only, never private chats; `TG_MARK_READ=0` turns it off) into `tg_vacancies`, skips short /
   duplicate texts, takes @handles / emails / phones from the post, and opens teletype.in and telegra.ph description pages linked from
-  a post (their text is stored in `linked_text` and shown to both LLM steps). Also finds groups for `/addgroup`.
+  a post (their text is stored in `linked_text` and shown to both LLM steps). Also finds groups for `/addgroup`, which accepts bot chats too (a vacancy bot's digests): read like a group, never marked read; chats with people are never touched.
   `TgSource` opens one connection per operation, one at a time. Session file: `auth/telegram.session`.
 - `hh/contacts.py`: best-effort search for a company's public contacts (DuckDuckGo HTML + plain HTTP), cached in the DB.
 - `hh/db.py`: SQLAlchemy models and helpers; SQLite `vacancies.db`. Tables: `vacancies` (hh.ru), `company_contacts`,
@@ -66,6 +66,6 @@ Git-ignored, never commit: `.env`, `auth/` (holds the Telegram session, i.e. ful
 - Connect with `ssh hostkey`.
 - If sudo is needed, the password is `SUDO_PASSWORD` in the local `.env`. Read it from there; never
   write it into files, commits, or logs.
-- Deployed at `~/vacancy-radar` on the VPS (git clone of `dev`, over https). `.env`, `auth/` and `CV.txt` are
+- Deployed at `~/vacancy-radar` on the VPS (git clone of `main`, over https). `.env`, `auth/` and `CV.txt` are
   copied there by hand (scp), with `SUDO_PASSWORD` stripped from the VPS `.env`. VPS host uid is 1003, so the
   VPS `.env` sets `APP_UID=1003`. Update with `git pull && docker compose up -d --build`.
