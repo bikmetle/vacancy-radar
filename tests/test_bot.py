@@ -190,10 +190,14 @@ class RecordingBot(FakeBot):
     pass
 
 
+def utc(hour, minute=0, day=17):
+    return datetime.datetime(2026, 12, day, hour, minute, tzinfo=datetime.timezone.utc).timestamp()
+
+
 class TestScanner:
-    def make(self, async_redis, keys, scan_fn, interval=3600):
+    def make(self, async_redis, keys, scan_fn, **kwargs):
         bot = RecordingBot()
-        return hhbot.Scanner(bot, async_redis, keys, ADMIN, scan_fn=scan_fn, interval=interval), bot
+        return hhbot.Scanner(bot, async_redis, keys, ADMIN, scan_fn=scan_fn, **kwargs), bot
 
     def test_run_reports_summary_and_records_time(self, async_redis, keys):
         scanner, bot = self.make(async_redis, keys, lambda: "3 new")
@@ -258,18 +262,55 @@ class TestScanner:
         run(go())
 
     def test_seconds_until_due(self, async_redis, keys):
-        import time
+        now = [utc(8)]
+        scanner, _ = self.make(async_redis, keys, lambda: "x", clock=lambda: now[0])
 
-        scanner, _ = self.make(async_redis, keys, lambda: "x", interval=100)
+        async def due(last):
+            await async_redis.set(keys.last_scan, str(last))
+            return await scanner.seconds_until_due()
 
         async def go():
             assert await scanner.seconds_until_due() == 0           # never ran
-            await async_redis.set(keys.last_scan, str(time.time() - 30))
-            assert 60 < await scanner.seconds_until_due() <= 70
-            await async_redis.set(keys.last_scan, str(time.time() - 500))
+            assert await due(utc(6, 1)) == 2 * 3600                 # 06:00 done, next is 10:00
+            assert await due(utc(5, 59)) == 0                       # 06:00 was missed
+            now[0] = utc(11)
+            assert await due(utc(10, 1)) == 19 * 3600               # next is tomorrow 06:00
+            now[0] = utc(3)
+            assert await due(utc(10, 1, day=16)) == 3 * 3600        # done yesterday at 10:00
+            assert await due(utc(7, day=16)) == 0                   # yesterday's 10:00 was missed
+
+        run(go())
+
+    def test_records_the_start_time(self, async_redis, keys):
+        now = [utc(6)]
+
+        def slow_scan():
+            now[0] = utc(10, 5)                                     # still running at the next time
+            return "ok"
+
+        scanner, _ = self.make(async_redis, keys, slow_scan, clock=lambda: now[0])
+
+        async def go():
+            await scanner.run("Scan")
             assert await scanner.seconds_until_due() == 0
 
         run(go())
+
+
+class TestScanTimes:
+    def test_default(self, monkeypatch):
+        monkeypatch.delenv("HH_SCAN_TIMES", raising=False)
+        assert hhbot.scan_times() == (datetime.time(6), datetime.time(10))
+
+    def test_from_env(self, monkeypatch):
+        monkeypatch.setenv("HH_SCAN_TIMES", "18:30, 07:00")
+        assert hhbot.scan_times() == (datetime.time(7), datetime.time(18, 30))
+
+    @pytest.mark.parametrize("value", ["6am", "25:00", "06:00,"])
+    def test_invalid(self, monkeypatch, value):
+        monkeypatch.setenv("HH_SCAN_TIMES", value)
+        with pytest.raises(hhbot.ConfigError, match="HH_SCAN_TIMES"):
+            hhbot.scan_times()
 
 
 class TestCheckCommand:
@@ -331,7 +372,8 @@ class TestScheduledScans:
     def test_runs_immediately_when_never_run_then_waits(self, async_redis, keys):
         calls = []
         bot = RecordingBot()
-        scanner = hhbot.Scanner(bot, async_redis, keys, ADMIN, scan_fn=lambda: calls.append(1) or "ok", interval=3600)
+        scanner = hhbot.Scanner(bot, async_redis, keys, ADMIN, scan_fn=lambda: calls.append(1) or "ok",
+                                clock=lambda: utc(8))
 
         async def go():
             task = asyncio.create_task(hhbot.scheduled_scans(scanner, max_sleep=0.02))
@@ -339,31 +381,32 @@ class TestScheduledScans:
             task.cancel()
 
         run(go())
-        assert len(calls) == 1                                    # not again: next one is 1 h away
+        assert len(calls) == 1                                    # not again: next one is at 10:00
         assert bot.sent[0][1] == "Scheduled scan: ok"
 
-    def test_runs_again_once_the_interval_has_passed(self, async_redis, keys):
+    def test_runs_again_at_the_next_scheduled_time(self, async_redis, keys):
         calls = []
+        now = [utc(8)]
         scanner = hhbot.Scanner(RecordingBot(), async_redis, keys, ADMIN,
-                                scan_fn=lambda: calls.append(1) or "ok", interval=0.2)
+                                scan_fn=lambda: calls.append(1) or "ok", clock=lambda: now[0])
 
         async def go():
             task = asyncio.create_task(hhbot.scheduled_scans(scanner, max_sleep=0.02))
-            await asyncio.sleep(0.7)
+            await asyncio.sleep(0.2)
+            now[0] = utc(10)
+            await asyncio.sleep(0.2)
             task.cancel()
 
         run(go())
-        assert 2 <= len(calls) <= 4
+        assert len(calls) == 2
 
     def test_recent_scan_delays_the_first_run(self, async_redis, keys):
-        import time
-
         calls = []
         scanner = hhbot.Scanner(RecordingBot(), async_redis, keys, ADMIN,
-                                scan_fn=lambda: calls.append(1) or "ok", interval=3600)
+                                scan_fn=lambda: calls.append(1) or "ok", clock=lambda: utc(8))
 
         async def go():
-            await async_redis.set(keys.last_scan, str(time.time() - 60))
+            await async_redis.set(keys.last_scan, str(utc(7)))
             task = asyncio.create_task(hhbot.scheduled_scans(scanner, max_sleep=0.02))
             await asyncio.sleep(0.2)
             task.cancel()

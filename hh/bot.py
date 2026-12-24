@@ -4,8 +4,8 @@
   message to the admin. Messages that ask for a login code are remembered by Telegram message id.
 * When the admin *replies* to such a message with a code, the code is pushed to Redis, where
   the blocked login process picks it up (see hh/bridge.py for the key layout).
-* `/check` starts a scan of hh.ru (hh/scan.py); a second scheduled task starts one every
-  SCAN_INTERVAL (12 h). The scan runs in a worker thread, so the bot keeps answering - which
+* `/check` starts a scan of hh.ru (hh/scan.py); a second scheduled task starts one daily at each
+  of SCAN_TIMES (06:00 and 10:00 UTC; HH_SCAN_TIMES overrides). The scan runs in a worker thread, so the bot keeps answering - which
   is what lets the admin send a login code while the scan waits for it.
 * After every scan the new vacancies are checked against the CV by an LLM (hh/matcher.py) and
   the ones that match are sent to the admin, then marked as sent in the database. Each message
@@ -33,7 +33,7 @@ import logging
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import redis.asyncio as aioredis
 from aiogram import Bot, Dispatcher, F, Router
@@ -50,7 +50,7 @@ from .bridge import CODE_MSG_TTL, CODE_RE, DEFAULT_REDIS_URL, Keys
 log = logging.getLogger(__name__)
 
 POLL_INTERVAL = 10  # seconds
-SCAN_INTERVAL = 12 * 60 * 60  # seconds between scheduled scans
+SCAN_TIMES = "06:00,10:00"  # daily scheduled scans, UTC
 SCAN_MAX_SLEEP = 10 * 60  # re-check the schedule at least this often (a manual /check moves it)
 MATCH_SEND_LIMIT = 50  # matches sent per run; the rest stay unsent and go out next time
 MATCH_SEND_PAUSE = 1.0  # seconds between messages (Telegram throttles a chat to about 1/s)
@@ -341,8 +341,27 @@ async def _tg_scan(tg):
     return result.summary() if result.groups else ""
 
 
-def scan_interval():
-    return float(os.getenv("HH_SCAN_INTERVAL_HOURS", "12")) * 3600
+def parse_scan_times(text):
+    """`"06:00,10:00"` -> sorted `datetime.time`s (UTC)."""
+    try:
+        times = {datetime.strptime(part.strip(), "%H:%M").time() for part in text.split(",")}
+    except ValueError:
+        raise ConfigError(f"HH_SCAN_TIMES must be a list of UTC times like {SCAN_TIMES}, got {text!r}") from None
+    return tuple(sorted(times))
+
+
+def scan_times():
+    return parse_scan_times(os.getenv("HH_SCAN_TIMES") or SCAN_TIMES)
+
+
+def surrounding_slots(times, now):
+    """The last scheduled time at or before `now` and the first one after it (unix times)."""
+    today = datetime.fromtimestamp(now, timezone.utc).date()
+    slots = [
+        datetime.combine(today + timedelta(days=days), t, timezone.utc).timestamp()
+        for days in (-1, 0, 1) for t in times
+    ]
+    return max(s for s in slots if s <= now), min(s for s in slots if s > now)
 
 
 class Scanner:
@@ -357,13 +376,15 @@ class Scanner:
     in either half is reported and does not stop the other.
     """
 
-    def __init__(self, bot, r, keys, admin_id, scan_fn=None, interval=SCAN_INTERVAL,
-                 match_fn=None, send_fn=None, tg_scan_fn=None, tg_match_fn=None, tg_send_fn=None):
+    def __init__(self, bot, r, keys, admin_id, scan_fn=None, times=None,
+                 match_fn=None, send_fn=None, tg_scan_fn=None, tg_match_fn=None, tg_send_fn=None,
+                 clock=time.time):
         self.bot, self.r, self.keys, self.admin_id = bot, r, keys, admin_id
         self.scan_fn = scan_fn or (lambda: hhscan.run_job().summary())  # blocking; run in a thread
         self.match_fn, self.send_fn = match_fn, send_fn
         self.tg_scan_fn, self.tg_match_fn, self.tg_send_fn = tg_scan_fn, tg_match_fn, tg_send_fn
-        self.interval = interval
+        self.times = times or parse_scan_times(SCAN_TIMES)
+        self.clock = clock
         self._busy = False
         self._tasks = set()  # strong references, so running scans are not garbage collected
 
@@ -389,16 +410,18 @@ class Scanner:
         await self._run(label)
 
     async def _run(self, label):
+        started = self.clock()
         try:
             try:
                 text = f"{label}: " + await asyncio.to_thread(self.scan_fn)
             except Exception as e:
                 log.exception("scan failed")
                 text = f"{label} failed: {e}"
+            # The start time, so a scan still running at a scheduled time does not count for it.
             # Recorded even after a failure (a broken scan must not be retried every few
             # minutes), and before `_busy` is cleared so the scheduler cannot see a stale time.
             try:
-                await self.r.set(self.keys.last_scan, str(time.time()))
+                await self.r.set(self.keys.last_scan, str(started))
             except Exception:
                 log.exception("could not record the scan time")
             await self._tell(text)
@@ -458,11 +481,15 @@ class Scanner:
         last = await self.r.get(self.keys.last_scan)
         if last is None:
             return 0.0  # never ran: scan right away
-        return max(0.0, float(last) + self.interval - time.time())
+        now = self.clock()
+        previous, upcoming = surrounding_slots(self.times, now)
+        if float(last) < previous:
+            return 0.0  # no scan since the last scheduled time (e.g. the bot was down then)
+        return upcoming - now
 
 
 async def scheduled_scans(scanner, max_sleep=SCAN_MAX_SLEEP, error_delay=60):
-    """The second scheduled task: start a scan whenever `scanner.interval` has passed."""
+    """The second scheduled task: start a scan at each of the daily `scanner.times`."""
     while True:
         try:
             if scanner.running:
@@ -621,7 +648,7 @@ async def run():
         tg_send_fn=lambda: send_tg_matches(bot, admin_id, letter_fn=hhmatcher.cover_letter_for_post),
     )
     scanner = Scanner(
-        bot, r, keys, admin_id, interval=scan_interval(),
+        bot, r, keys, admin_id, times=scan_times(),
         match_fn=_match_job,
         send_fn=lambda: send_matches(bot, admin_id, letter_fn=hhmatcher.cover_letter_for),
         **tg_steps,
@@ -636,8 +663,8 @@ async def run():
         background.append(asyncio.create_task(poll_outbox(bot, r, keys, admin_id)))
         background.append(asyncio.create_task(scheduled_scans(scanner)))
         log.info(
-            "bot started; polling Redis every %ss, scanning hh.ru every %.0fh",
-            POLL_INTERVAL, scanner.interval / 3600,
+            "bot started; polling Redis every %ss, scanning daily at %s UTC",
+            POLL_INTERVAL, ", ".join(f"{t:%H:%M}" for t in scanner.times),
         )
 
     @dp.shutdown()

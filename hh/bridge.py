@@ -13,7 +13,7 @@ Keys (all start with HH_REDIS_PREFIX, default "hh"):
     <prefix>:tg:code_msg:<id>   set (with TTL) for every Telegram message that asks for a code
     <prefix>:login:codes        codes sent by the admin, waiting for the login process
     <prefix>:login:waiting      exists while a login process is blocked waiting for a code
-    <prefix>:scan:last_run      unix time the last vacancy scan finished (drives the 12 h schedule)
+    <prefix>:scan:last_run      unix time the last vacancy scan started (drives the daily schedule)
     <prefix>:review:cursor      JSON {"at", "id"}: last non-matching vacancy shown by /review
 """
 import json

@@ -31,7 +31,7 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
 - `hh/db.py`: SQLAlchemy models and helpers; SQLite `vacancies.db`. Tables: `vacancies` (hh.ru), `company_contacts`,
   `tg_groups` (groups to search; `/delgroup` only disables a row so the folder sync does not re-add it), `tg_vacancies`
   (one row per Telegram message: `is_vacancy` = step 1, `is_matching` = step 2, then the same sent fields as hh).
-- `hh/bot.py`: aiogram Telegram bot; admin remote control, scheduled scans every `HH_SCAN_INTERVAL_HOURS`, `/check` starts one, `/review` pages through vacancies judged not matching (newest first; `/review reset` restarts).
+- `hh/bot.py`: aiogram Telegram bot; admin remote control, scheduled scans daily at `HH_SCAN_TIMES` (UTC, default 06:00 and 10:00), `/check` starts one, `/review` pages through vacancies judged not matching (newest first; `/review reset` restarts).
   After the hh.ru part of every scan (`/check` or scheduled) the Telegram groups are scanned, matched and sent the same
   way (`Scanner.tg_*_fn`). `/groups`, `/addgroup [title part | id | @name | link]` (alone: lists the account's groups),
   `/delgroup <id>` (disables) manage `tg_groups`. Telegram is optional: without `TG_API_ID` / `TG_API_HASH` the bot only does hh.ru.
@@ -42,7 +42,7 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
 ## Configuration
 
 Settings come from `.env` (template: `.env.sample`): `HH_EMAIL`, `AI_BASE_URL`, `OPENAI_KEY`,
-`OPENAI_MODEL`, `TG_BOT_TOKEN`, `TG_ADMIN_ID`, `REDIS_URL`, `HH_SCAN_INTERVAL_HOURS`,
+`OPENAI_MODEL`, `TG_BOT_TOKEN`, `TG_ADMIN_ID`, `REDIS_URL`, `HH_SCAN_TIMES`,
 `HH_SCAN_PAGES`, `HH_MATCH_LIMIT`, `HH_FIND_CONTACTS`. Optional: `HH_DB_URL`, `CV_PATH`; for Telegram groups
 `TG_API_ID`, `TG_API_HASH` (from my.telegram.org/apps), `TG_FOLDER` (Telegram folder to read, e.g. `Job`), `TG_MAX_AGE_DAYS`
 (ignore unread messages older than this, default 7), `TG_MARK_READ` (default 1), `TG_SESSION`.
