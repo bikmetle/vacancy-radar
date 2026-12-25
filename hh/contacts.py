@@ -11,7 +11,6 @@ result, never an exception, so sending vacancies to Telegram is never blocked by
 `HH_FIND_CONTACTS=0` turns the whole thing off.
 """
 import logging
-import os
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
@@ -21,6 +20,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from . import db
+from .config import env_flag
 
 log = logging.getLogger(__name__)
 
@@ -289,7 +289,7 @@ def _add_social_results(name, results, contacts):
 # --- per vacancy, cached ----------------------------------------------------
 
 def enabled():
-    return os.getenv("HH_FIND_CONTACTS", "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_flag("HH_FIND_CONTACTS")
 
 
 def employer_key(vacancy):

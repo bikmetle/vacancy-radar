@@ -19,7 +19,7 @@ unread messages older than `TG_MAX_AGE_DAYS`, which are ignored, get marked too.
 to be a vacancy, or whose text was already stored (the same post in another group) are skipped. Some posts only tease and keep the description on a teletype.in or telegra.ph page: that page is opened
 and its text is stored with the message, so both LLM steps see the whole vacancy.
 
-The LLM steps live in hh/matcher.py; contacts, the cover letter and sending in hh/contacts.py and hh/bot.py.
+The LLM steps live in hh/matcher.py; contacts, the cover letter and sending in hh/contacts.py and hh/delivery.py.
 
 Settings in .env: TG_API_ID, TG_API_HASH (from https://my.telegram.org/apps), TG_FOLDER (folder name),
 optional TG_SESSION (session file path, default auth/telegram), TG_MAX_AGE_DAYS (default 7),
@@ -41,7 +41,7 @@ from bs4 import BeautifulSoup
 
 from . import contacts as hhcontacts
 from . import db
-from .auth import PROJECT_ROOT
+from .config import PROJECT_ROOT, env_flag
 from .contacts import EMAIL_RE, PHONE_RE, normalize_phone
 
 log = logging.getLogger(__name__)
@@ -121,7 +121,7 @@ def max_age_days():
 
 
 def mark_read_enabled():
-    return os.getenv("TG_MARK_READ", "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_flag("TG_MARK_READ")
 
 
 def folder_name():

@@ -31,10 +31,14 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
 - `hh/db.py`: SQLAlchemy models and helpers; SQLite `vacancies.db`. Tables: `vacancies` (hh.ru), `company_contacts`,
   `tg_groups` (groups to search; `/delgroup` only disables a row so the folder sync does not re-add it), `tg_vacancies`
   (one row per Telegram message: `is_vacancy` = step 1, `is_matching` = step 2, then the same sent fields as hh).
-- `hh/bot.py`: aiogram Telegram bot; admin remote control, scheduled scans daily at `HH_SCAN_TIMES` (UTC, default 06:00 and 10:00), `/check` starts one, `/review` pages through vacancies judged not matching (newest first; `/review reset` restarts).
+- `hh/bot.py`: aiogram Telegram bot: admin commands, outbox relay, startup wiring. Scheduled scans (`hh/scanner.py`) run daily at `HH_SCAN_TIMES` (UTC, default 06:00 and 10:00), `/check` starts one, `/review` pages through vacancies judged not matching (newest first; `/review reset` restarts).
   After the hh.ru part of every scan (`/check` or scheduled) the Telegram groups are scanned, matched and sent the same
-  way (`Scanner.tg_*_fn`). `/groups`, `/addgroup [title part | id | @name | link]` (alone: lists the account's groups),
+  way (`Scanner.tg_*_fn`, hh/scanner.py). `/groups`, `/addgroup [title part | id | @name | link]` (alone: lists the account's groups),
   `/delgroup <id>` (disables) manage `tg_groups`. Telegram is optional: without `TG_API_ID` / `TG_API_HASH` the bot only does hh.ru.
+- `hh/scanner.py`: the daily schedule and the steps of one run (scan -> match -> send).
+- `hh/delivery.py`: sends matches and `/review` pages. `hh/messages.py`: message texts.
+- `hh/config.py`: project paths, `.env` loading, `ConfigError`.
+- `caddy/`: the server's global Caddy: base `Caddyfile`, `sites/opencode-proxy.caddy`, `install.sh`.
 - `hh/bridge.py`: Redis bridge so the login code (emailed by hh.ru) can be sent to the blocked login process through the Telegram bot.
 - `auto-apply.py`, `test.py`: older standalone scripts, not part of the `hh` package.
 - `tests/`: pytest (`requirements-dev.txt`, uses fakeredis).
@@ -54,8 +58,8 @@ Git-ignored, never commit: `.env`, `auth/` (holds the Telegram session, i.e. ful
 - Local: `python -m hh bot` (needs Redis at `REDIS_URL`).
 - Docker: `docker compose up -d --build` (set `APP_UID=$(id -u)` in `.env` if your host uid is not 1000). Compose runs the bot plus Redis, mounts `./auth` and `./CV.txt`,
   keeps the DB in the `data` volume, and overrides `REDIS_URL` / `HH_DB_URL`.
-  The LLM goes through a `caddy` service (`caddy/Caddyfile`, same rewriting proxy as the one on the dev machine, to
-  opencode.ai); compose sets `AI_BASE_URL=http://caddy:8787/v1` for the bot, so `.env` keeps the local `127.0.0.1:8787` value.
+  The LLM goes through the host's global Caddy (not a compose service): compose sets
+  `AI_BASE_URL=${DOCKER_AI_BASE_URL:-http://host.docker.internal:8787/v1}`, so `.env` keeps the local `127.0.0.1:8787` value.
 - Telegram groups, first time: `python -m hh tg-setup` (Docker: `docker compose run --rm bot python -m hh tg-setup`;
   saves `TG_API_ID` / `TG_API_HASH` to `.env`, logs in with phone, code and 2FA password, lists your groups), then `/addgroup`
   in the bot. `tg-login` is the login step alone.
@@ -68,4 +72,7 @@ Git-ignored, never commit: `.env`, `auth/` (holds the Telegram session, i.e. ful
   write it into files, commits, or logs.
 - Deployed at `~/vacancy-radar` on the VPS (git clone of `main`, over https). `.env`, `auth/` and `CV.txt` are
   copied there by hand (scp), with `SUDO_PASSWORD` stripped from the VPS `.env`. VPS host uid is 1003, so the
-  VPS `.env` sets `APP_UID=1003`. Update with `git pull && docker compose up -d --build`.
+  VPS `.env` sets `APP_UID=1003`. Update with `git pull && docker compose up -d --build --remove-orphans`.
+- Global Caddy: systemd service shared by all projects on the VPS; `/etc/caddy/sites/*.caddy`, this project's proxy
+  on 8787 (localhost and docker0 only, ufw rule for containers). Apply changes with `sudo caddy/install.sh`.
+  nginx owns ports 80/443 there, so Caddy must not take them.

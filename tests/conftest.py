@@ -2,13 +2,13 @@ import fakeredis
 import fakeredis.aioredis
 import pytest
 
-from hh import auth, bridge
+from hh import bridge, config
 
 
 @pytest.fixture(autouse=True)
 def isolated_env(monkeypatch):
     """No test may read the real .env or talk to the real environment."""
-    monkeypatch.setattr(auth, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(config, "load_dotenv", lambda *a, **k: None)
     for var in ("HH_EMAIL", "REDIS_URL", "HH_REDIS_PREFIX", "HH_CODE_TIMEOUT", "HH_DB_URL",
                 "TG_FOLDER", "TG_MARK_READ", "TG_API_ID", "TG_API_HASH", "TG_SESSION", "TG_MAX_AGE_DAYS", "OPENAI_KEY", "OPENAI_API_KEY", "OPENAI_MODEL", "AI_BASE_URL", "CV_PATH", "HH_MATCH_LIMIT", "HH_FIND_CONTACTS"):
         monkeypatch.delenv(var, raising=False)

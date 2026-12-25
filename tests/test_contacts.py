@@ -3,7 +3,7 @@ import datetime
 import pytest
 from sqlalchemy.orm import sessionmaker
 
-from hh import bot as hhbot
+from hh import messages
 from hh import contacts, db
 
 SEARCH_HTML = """
@@ -181,15 +181,15 @@ class TestInMessage:
 
     def test_block_sits_before_the_link(self, factory):
         found = contacts.find_contacts("Ромашка Софт", fake_web(WEB))
-        text = hhbot.format_match(self.vacancy(factory), found)
+        text = messages.format_match(self.vacancy(factory), found)
         assert "Company contacts:\nsite: https://www.romashka-soft.ru/" in text
         assert text.index("Company contacts") < text.index("https://hh.ru/vacancy/1")
         assert text.endswith("https://hh.ru/vacancy/1")
 
     def test_nothing_found_and_switched_off(self, factory):
         v = self.vacancy(factory)
-        assert "Company contacts: nothing found online" in hhbot.format_match(v, contacts.Contacts())
-        assert "Company contacts" not in hhbot.format_match(v, None)
+        assert "Company contacts: nothing found online" in messages.format_match(v, contacts.Contacts())
+        assert "Company contacts" not in messages.format_match(v, None)
 
 
 class TestForTelegramVacancy:

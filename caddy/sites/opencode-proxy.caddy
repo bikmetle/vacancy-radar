@@ -1,0 +1,34 @@
+# Maps OpenAI-style paths to opencode.ai. Any project on the server can use it:
+# from the host as http://127.0.0.1:8787/v1, from a container as http://host.docker.internal:8787/v1.
+
+:8787 {
+	# Never public: localhost and the Docker bridge (what `host-gateway` points to) only.
+	bind 127.0.0.1 172.17.0.1
+
+	header Access-Control-Allow-Origin *
+	header Access-Control-Allow-Headers *
+	header Access-Control-Allow-Methods "GET, POST, OPTIONS"
+	@preflight method OPTIONS
+	respond @preflight 204
+
+	# model list lives outside the /openai/ prefix
+	@models path /v1/models /models
+	rewrite @models /inference/go/v1/models
+
+	# POST to the bare base URL -> chat completions
+	@bare {
+		method POST
+		path /v1 /v1/
+	}
+	rewrite @bare /inference/go/openai/v1/chat/completions
+
+	@rest not path /inference/*
+	rewrite @rest /inference/go/openai{uri}
+
+	reverse_proxy https://opencode.ai {
+		header_up Host opencode.ai
+		header_up x-opencode-session "ses_obsidian_fixed_01"
+		header_up User-Agent "obsidian-go-proxy/1.0"
+		flush_interval -1
+	}
+}

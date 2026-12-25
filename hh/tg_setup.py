@@ -14,9 +14,8 @@ import re
 from pathlib import Path
 
 from . import tg
-from .auth import PROJECT_ROOT
+from .config import ENV_PATH, load_env
 
-ENV_PATH = PROJECT_ROOT / ".env"
 API_HASH_RE = re.compile(r"[0-9a-f]{32}")
 
 
@@ -76,11 +75,9 @@ def require_telethon():
 
 
 def main():
-    from dotenv import load_dotenv
-
     require_telethon()
 
-    load_dotenv(ENV_PATH)  # current values become the defaults
+    load_env()  # current values become the defaults
     print("Telegram account setup\n")
     print("You need an API id and hash for your Telegram account:")
     print("  1. open https://my.telegram.org/apps and log in with your phone number")

@@ -28,7 +28,6 @@ All datetimes are stored as naive UTC (SQLite has no time zones).
 """
 import os
 from datetime import datetime, timezone
-from pathlib import Path
 
 from sqlalchemy import (
     JSON,
@@ -49,7 +48,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+from .config import PROJECT_ROOT
+
 DEFAULT_DB_URL = f"sqlite:///{PROJECT_ROOT / 'vacancies.db'}"
 
 
@@ -264,18 +264,34 @@ def touch_seen(session, vacancy_ids):
         session.flush()
 
 
+def _require(session, table, row_id, label):
+    row = session.get(table, int(row_id))
+    if row is None:
+        raise KeyError(f"{label} {row_id} is not in the database")
+    return row
+
+
+def _set_verdict(session, row, is_matching, reason, score, model):
+    row.is_matching = bool(is_matching)
+    row.match_reason = reason
+    row.match_score = score
+    row.matched_by = model
+    row.matched_at = utcnow()
+    session.flush()
+    return row
+
+
+def _set_sent(session, row):
+    row.sent_to_tg = True
+    row.sent_to_tg_at = utcnow()
+    session.flush()
+    return row
+
+
 def set_match(session, vacancy_id, is_matching, reason=None, score=None, model=None):
     """Record the CV-match verdict for a vacancy."""
-    vacancy = session.get(Vacancy, int(vacancy_id))
-    if vacancy is None:
-        raise KeyError(f"vacancy {vacancy_id} is not in the database")
-    vacancy.is_matching = bool(is_matching)
-    vacancy.match_reason = reason
-    vacancy.match_score = score
-    vacancy.matched_by = model
-    vacancy.matched_at = utcnow()
-    session.flush()
-    return vacancy
+    vacancy = _require(session, Vacancy, vacancy_id, "vacancy")
+    return _set_verdict(session, vacancy, is_matching, reason, score, model)
 
 
 def save_company_contacts(session, key, name, data):
@@ -291,19 +307,11 @@ def save_company_contacts(session, key, name, data):
 
 def mark_sent(session, vacancy_id):
     """Mark a vacancy as sent to Telegram (i.e. seen)."""
-    vacancy = session.get(Vacancy, int(vacancy_id))
-    if vacancy is None:
-        raise KeyError(f"vacancy {vacancy_id} is not in the database")
-    vacancy.sent_to_tg = True
-    vacancy.sent_to_tg_at = utcnow()
-    session.flush()
-    return vacancy
+    return _set_sent(session, _require(session, Vacancy, vacancy_id, "vacancy"))
 
 
 def mark_applied(session, vacancy_id, cover_letter=None):
-    vacancy = session.get(Vacancy, int(vacancy_id))
-    if vacancy is None:
-        raise KeyError(f"vacancy {vacancy_id} is not in the database")
+    vacancy = _require(session, Vacancy, vacancy_id, "vacancy")
     vacancy.applied = True
     vacancy.applied_at = utcnow()
     vacancy.cover_letter = cover_letter
@@ -349,9 +357,7 @@ def add_tg_vacancy(session, chat_id, message_id, text, text_hash, **fields):
 
 def set_tg_vacancy_check(session, vacancy_id, is_vacancy, title=None, employer_name=None, reason=None, model=None):
     """Step 1: record whether a Telegram message is a vacancy, with the title / company read from it."""
-    vacancy = session.get(TgVacancy, int(vacancy_id))
-    if vacancy is None:
-        raise KeyError(f"telegram vacancy {vacancy_id} is not in the database")
+    vacancy = _require(session, TgVacancy, vacancy_id, "telegram vacancy")
     vacancy.is_vacancy = bool(is_vacancy)
     vacancy.title = title or None
     vacancy.employer_name = employer_name or None
@@ -363,26 +369,12 @@ def set_tg_vacancy_check(session, vacancy_id, is_vacancy, title=None, employer_n
 
 def set_tg_match(session, vacancy_id, is_matching, reason=None, score=None, model=None):
     """Step 2: record the CV-match verdict for a Telegram vacancy."""
-    vacancy = session.get(TgVacancy, int(vacancy_id))
-    if vacancy is None:
-        raise KeyError(f"telegram vacancy {vacancy_id} is not in the database")
-    vacancy.is_matching = bool(is_matching)
-    vacancy.match_reason = reason
-    vacancy.match_score = score
-    vacancy.matched_by = model
-    vacancy.matched_at = utcnow()
-    session.flush()
-    return vacancy
+    vacancy = _require(session, TgVacancy, vacancy_id, "telegram vacancy")
+    return _set_verdict(session, vacancy, is_matching, reason, score, model)
 
 
 def mark_tg_sent(session, vacancy_id):
-    vacancy = session.get(TgVacancy, int(vacancy_id))
-    if vacancy is None:
-        raise KeyError(f"telegram vacancy {vacancy_id} is not in the database")
-    vacancy.sent_to_tg = True
-    vacancy.sent_to_tg_at = utcnow()
-    session.flush()
-    return vacancy
+    return _set_sent(session, _require(session, TgVacancy, vacancy_id, "telegram vacancy"))
 
 
 # ---------------------------------------------------------------------------
@@ -432,37 +424,29 @@ def tg_text_known(session, text_hash):
     return session.scalar(select(TgVacancy.id).where(TgVacancy.text_hash == text_hash).limit(1)) is not None
 
 
-def pending_tg_vacancy_check(session, limit=None):
-    """Telegram messages not yet checked for being a vacancy (step 1), newest first."""
+def _newest_tg(session, limit, *conditions):
     stmt = (
         select(TgVacancy)
-        .where(TgVacancy.is_vacancy.is_(None))
+        .where(*conditions)
         .order_by(TgVacancy.posted_at.desc(), TgVacancy.id.desc())
         .limit(limit)
     )
     return list(session.scalars(stmt))
+
+
+def pending_tg_vacancy_check(session, limit=None):
+    """Telegram messages not yet checked for being a vacancy (step 1), newest first."""
+    return _newest_tg(session, limit, TgVacancy.is_vacancy.is_(None))
 
 
 def pending_tg_match(session, limit=None):
     """Telegram vacancies not yet checked against the CV (step 2), newest first."""
-    stmt = (
-        select(TgVacancy)
-        .where(TgVacancy.is_vacancy.is_(True), TgVacancy.is_matching.is_(None))
-        .order_by(TgVacancy.posted_at.desc(), TgVacancy.id.desc())
-        .limit(limit)
-    )
-    return list(session.scalars(stmt))
+    return _newest_tg(session, limit, TgVacancy.is_vacancy.is_(True), TgVacancy.is_matching.is_(None))
 
 
 def unsent_tg_matches(session, limit=None):
     """Matching Telegram vacancies the admin has not seen yet, newest first."""
-    stmt = (
-        select(TgVacancy)
-        .where(TgVacancy.is_matching.is_(True), TgVacancy.sent_to_tg.is_(False))
-        .order_by(TgVacancy.posted_at.desc(), TgVacancy.id.desc())
-        .limit(limit)
-    )
-    return list(session.scalars(stmt))
+    return _newest_tg(session, limit, TgVacancy.is_matching.is_(True), TgVacancy.sent_to_tg.is_(False))
 
 
 def rejected_sort_key():

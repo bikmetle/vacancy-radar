@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import db
-from .auth import PROJECT_ROOT
+from .config import PROJECT_ROOT
 
 log = logging.getLogger(__name__)
 
@@ -165,11 +165,13 @@ def _salary(v):
     return f"{parts} ({', '.join(extras)})" if extras else parts
 
 
+def _clip(text, limit):
+    return text[:limit] + " [...]" if len(text) > limit else text
+
+
 def describe_vacancy(v):
     """The vacancy as plain text for the model."""
-    description = (v.description or "").strip()
-    if len(description) > DESCRIPTION_LIMIT:
-        description = description[:DESCRIPTION_LIMIT] + " [...]"
+    description = _clip((v.description or "").strip(), DESCRIPTION_LIMIT)
     lines = [
         f"Title: {v.title or '-'}",
         f"Company: {v.employer_name or '-'}",
@@ -189,21 +191,31 @@ def describe_vacancy(v):
 _TRUE, _FALSE = {"true", "yes"}, {"false", "no"}
 
 
-def parse_verdict(text):
-    """Verdict from the model's answer; ValueError if it is not what the prompt asked for."""
+def _json_object(text):
+    """The JSON object in the model's answer (which may have text around it); ValueError without one."""
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end < start:
         raise ValueError(f"no JSON object in the answer: {text[:200]!r}")
     try:
-        data = json.loads(text[start:end + 1])
+        return json.loads(text[start:end + 1])
     except ValueError as e:
         raise ValueError(f"answer is not valid JSON: {text[:200]!r}") from e
 
-    flag = data.get("is_matching")
+
+def _flag(data, key, text):
+    """A yes/no field of the answer, also accepted as a string."""
+    flag = data.get(key)
     if isinstance(flag, str) and flag.strip().lower() in _TRUE | _FALSE:
         flag = flag.strip().lower() in _TRUE
     if not isinstance(flag, bool):
-        raise ValueError(f"'is_matching' is missing or not a boolean: {text[:200]!r}")
+        raise ValueError(f"'{key}' is missing or not a boolean: {text[:200]!r}")
+    return flag
+
+
+def parse_verdict(text):
+    """Verdict from the model's answer; ValueError if it is not what the prompt asked for."""
+    data = _json_object(text)
+    flag = _flag(data, "is_matching", text)
 
     score = data.get("score")
     if isinstance(score, str) and re.fullmatch(r"\d+(\.\d+)?", score.strip()):
@@ -219,50 +231,37 @@ POST_TEXT_LIMIT = 3000  # characters of the message itself sent to the model
 
 def describe_post(v):
     """A Telegram message (and the page it links to, if one was read) as plain text for the model."""
-    text = (v.text or "").strip()
-    if len(text) > POST_TEXT_LIMIT:
-        text = text[:POST_TEXT_LIMIT] + " [...]"
-    lines = [f"Group: {v.chat_title or '-'}", f"Posted by: {v.sender or '-'}", "", "Message:", text]
+    lines = [f"Group: {v.chat_title or '-'}", f"Posted by: {v.sender or '-'}", "",
+             "Message:", _clip((v.text or "").strip(), POST_TEXT_LIMIT)]
     linked = (getattr(v, "linked_text", None) or "").strip()
     if linked:
-        if len(linked) > DESCRIPTION_LIMIT:
-            linked = linked[:DESCRIPTION_LIMIT] + " [...]"
-        lines += ["", "Page linked from the message:", linked]
+        lines += ["", "Page linked from the message:", _clip(linked, DESCRIPTION_LIMIT)]
     return "\n".join(lines)
-
-
-def _json_object(text):
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError(f"no JSON object in the answer: {text[:200]!r}")
-    try:
-        return json.loads(text[start:end + 1])
-    except ValueError as e:
-        raise ValueError(f"answer is not valid JSON: {text[:200]!r}") from e
 
 
 def parse_classification(text):
     """Classification from the model's answer; ValueError if it is not what the prompt asked for."""
     data = _json_object(text)
-    flag = data.get("is_vacancy")
-    if isinstance(flag, str) and flag.strip().lower() in _TRUE | _FALSE:
-        flag = flag.strip().lower() in _TRUE
-    if not isinstance(flag, bool):
-        raise ValueError(f"'is_vacancy' is missing or not a boolean: {text[:200]!r}")
-    field = lambda key: str(data.get(key) or "").strip()  # noqa: E731
+    flag = _flag(data, "is_vacancy", text)
+
+    def field(key):
+        return str(data.get(key) or "").strip()
+
     return Classification(flag, field("title")[:200], field("company")[:200], field("reason"))
+
+
+async def _ask(client, model, system, user):
+    """One chat completion; the text of the answer."""
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+    )
+    return response.choices[0].message.content or ""
 
 
 async def classify_post(client, model, cv, post):
     """Step 1: ask the model whether a Telegram message is a vacancy. (`cv` is not needed, nor sent.)"""
-    response = await client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": TG_CLASSIFY_PROMPT},
-            {"role": "user", "content": describe_post(post)},
-        ],
-    )
-    return parse_classification(response.choices[0].message.content or "")
+    return parse_classification(await _ask(client, model, TG_CLASSIFY_PROMPT, describe_post(post)))
 
 
 async def evaluate_post(client, model, cv, post):
@@ -272,25 +271,12 @@ async def evaluate_post(client, model, cv, post):
 
 async def evaluate(client, model, cv, vacancy, describe=describe_vacancy):
     """Ask the model about one vacancy. Raises on API errors or an unusable answer."""
-    response = await client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT + cv},
-            {"role": "user", "content": describe(vacancy)},
-        ],
-    )
-    return parse_verdict(response.choices[0].message.content or "")
+    return parse_verdict(await _ask(client, model, SYSTEM_PROMPT + cv, describe(vacancy)))
 
 
 def parse_cover_letter(text):
     """(russian, english) from the model's answer; ValueError if either part is missing."""
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError(f"no JSON object in the answer: {text[:200]!r}")
-    try:
-        data = json.loads(text[start:end + 1])
-    except ValueError as e:
-        raise ValueError(f"answer is not valid JSON: {text[:200]!r}") from e
+    data = _json_object(text)
     ru, en = (str(data.get(k) or "").strip() for k in ("ru", "en"))
     if not ru or not en:
         raise ValueError(f"'ru' or 'en' is missing in the answer: {text[:200]!r}")
@@ -302,14 +288,7 @@ async def write_cover_letter(client, model, cv, vacancy, describe=describe_vacan
 
     `describe` turns the vacancy into text for the model (`describe_post` for Telegram messages).
     """
-    response = await client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": COVER_LETTER_PROMPT + cv},
-            {"role": "user", "content": describe(vacancy)},
-        ],
-    )
-    return parse_cover_letter(response.choices[0].message.content or "")
+    return parse_cover_letter(await _ask(client, model, COVER_LETTER_PROMPT + cv, describe(vacancy)))
 
 
 def cover_letter_for(vacancy, describe=describe_vacancy):
@@ -366,6 +345,14 @@ async def _match_pending(client, model, cv, session_factory, limit, max_failures
         gate = asyncio.Semaphore(max(1, concurrency))
         in_a_row = 0
 
+        def record_failure(error, what, vacancy):
+            """Count a failed vacancy; must be called from an `except` block (logs the traceback)."""
+            nonlocal in_a_row
+            result.failed += 1
+            in_a_row += 1
+            result.last_error = f"{type(error).__name__}: {error}"[:300]
+            log.exception("could not %s vacancy %s", what, vacancy.id)
+
         async def judge(vacancy):
             nonlocal in_a_row
             async with gate:
@@ -374,10 +361,7 @@ async def _match_pending(client, model, cv, session_factory, limit, max_failures
                 try:
                     verdict = await source.evaluate(client, model, cv, vacancy)
                 except Exception as e:
-                    result.failed += 1
-                    in_a_row += 1
-                    result.last_error = f"{type(e).__name__}: {e}"[:300]
-                    log.error("could not check vacancy %s", vacancy.id, exc_info=True)
+                    record_failure(e, "check", vacancy)
                     if in_a_row >= max_failures:
                         result.aborted = True
                     return
@@ -388,10 +372,7 @@ async def _match_pending(client, model, cv, session_factory, limit, max_failures
                 session.commit()
             except Exception as e:
                 session.rollback()
-                result.failed += 1
-                in_a_row += 1
-                result.last_error = f"{type(e).__name__}: {e}"[:300]
-                log.exception("could not store the verdict for vacancy %s", vacancy.id)
+                record_failure(e, "store the verdict for", vacancy)
                 return
             in_a_row = 0
             result.evaluated += 1

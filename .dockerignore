@@ -12,5 +12,7 @@ hh-login
 CV.txt
 vacancies.db
 tests
+caddy
+README.md
 test.py
 auto-apply.py

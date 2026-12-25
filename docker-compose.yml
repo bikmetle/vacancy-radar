@@ -10,22 +10,16 @@ services:
       # override the localhost values from .env, which point inside the container
       REDIS_URL: redis://redis:6379/0
       HH_DB_URL: sqlite:////data/vacancies.db
-      AI_BASE_URL: http://caddy:8787/v1   # local rewriting proxy (see caddy/Caddyfile)
+      # the server's global Caddy on the host (caddy/install.sh); DOCKER_AI_BASE_URL in .env points elsewhere
+      AI_BASE_URL: ${DOCKER_AI_BASE_URL:-http://host.docker.internal:8787/v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # the host, as seen from the container
     volumes:
       - ./auth:/app/auth          # hh.ru cookies/headers (created by the login)
       - ./CV.txt:/app/CV.txt:ro
       - data:/data                # vacancies.db
     depends_on:
       - redis
-      - caddy
-
-  # Same proxy as the Caddy on the dev machine: maps OpenAI-style paths to opencode.ai.
-  # Not published on the host; only the bot reaches it.
-  caddy:
-    image: caddy:2-alpine
-    restart: unless-stopped
-    volumes:
-      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
 
   redis:
     image: redis:7-alpine

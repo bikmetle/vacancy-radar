@@ -19,11 +19,11 @@ from pathlib import Path
 from typing import Callable
 
 import requests
-from dotenv import load_dotenv
+
+from .config import PROJECT_ROOT, load_env
 
 log = logging.getLogger(__name__)
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_AUTH_DIR = PROJECT_ROOT / "auth"
 
 BASE_URL = "https://hh.ru"
@@ -182,7 +182,7 @@ def login(
     `notify(text)`, if given, is told when the login succeeds or finally fails.
     """
     notify = notify or (lambda text: None)
-    load_dotenv(PROJECT_ROOT / ".env")
+    load_env()
     email = (email or os.getenv("HH_EMAIL", "")).strip()
     if not email:
         raise LoginError("HH_EMAIL is not set in .env (add a line: HH_EMAIL=you@example.com)")
@@ -243,7 +243,7 @@ def login_from_env(email=None, auth_dir=DEFAULT_AUTH_DIR, terminal=False, telegr
     """
     from . import bridge  # imported lazily so plain terminal use does not need redis running
 
-    load_dotenv(PROJECT_ROOT / ".env")
+    load_env()
     email = (email or os.getenv("HH_EMAIL", "")).strip()
     if telegram is None:
         telegram = not terminal and bridge.is_configured()
