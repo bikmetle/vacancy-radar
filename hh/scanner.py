@@ -1,4 +1,4 @@
-"""When scans run, and what one run does: scan -> CV match -> send, first for hh.ru, then for Telegram."""
+"""When scans run, and what one run does: scan -> CV match -> send, first for hh.ru and Habr Career, then for Telegram."""
 import asyncio
 import logging
 import os
@@ -44,6 +44,9 @@ class Scanner:
     or "") -> report -> `send_fn` (async; sends the matches). The last two are optional and
     off unless given. The whole run counts as one scan: no second one starts meanwhile.
 
+    `habr_scan_fn` (blocking; returns a summary or "") is optional too and runs right after the
+    hh.ru scan: its vacancies share the table, so the same matching and sending covers them.
+
     When the hh.ru part is done, the Telegram groups get the same treatment: `tg_scan_fn`
     (async; returns a summary or "") -> `tg_match_fn` -> `tg_send_fn`, all optional. A failure
     in either half is reported and does not stop the other.
@@ -51,9 +54,10 @@ class Scanner:
 
     def __init__(self, bot, r, keys, admin_id, scan_fn=None, times=None,
                  match_fn=None, send_fn=None, tg_scan_fn=None, tg_match_fn=None, tg_send_fn=None,
-                 clock=time.time):
+                 habr_scan_fn=None, clock=time.time):
         self.bot, self.r, self.keys, self.admin_id = bot, r, keys, admin_id
         self.scan_fn = scan_fn or (lambda: hhscan.run_job().summary())  # blocking; run in a thread
+        self.habr_scan_fn = habr_scan_fn
         self.match_fn, self.send_fn = match_fn, send_fn
         self.tg_scan_fn, self.tg_match_fn, self.tg_send_fn = tg_scan_fn, tg_match_fn, tg_send_fn
         self.times = times or parse_scan_times(SCAN_TIMES)
@@ -98,6 +102,8 @@ class Scanner:
             except Exception:
                 log.exception("could not record the scan time")
             await self._tell(text)
+            if self.habr_scan_fn is not None:
+                await self._step("Habr Career", lambda: asyncio.to_thread(self.habr_scan_fn), failure="Habr Career scan")
             await self._match_and_send()
             await self._tg_scan_match_send()
         finally:

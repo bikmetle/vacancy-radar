@@ -5,6 +5,7 @@ auth/
 hh-login/
 .local
 vacancies.db
+*.har
 __pycache__/
 .vscode/
 CV.txt

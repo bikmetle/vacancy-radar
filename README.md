@@ -1,10 +1,10 @@
 # vacancy-radar
 
-A Telegram bot that watches [hh.ru](https://hh.ru) and your Telegram job groups, asks an LLM which
+A Telegram bot that watches [hh.ru](https://hh.ru), [Habr Career](https://career.habr.com) and your Telegram job groups, asks an LLM which
 vacancies fit your CV, and sends you the ones that do, with company contacts and a draft cover letter.
 
 ```
-scan hh.ru  ->  store in SQLite  ->  LLM matches against CV.txt  ->  find company contacts  ->  send to Telegram
+scan hh.ru + Habr Career  ->  store in SQLite  ->  LLM matches against CV.txt  ->  find company contacts  ->  send to Telegram
 ```
 
 The same pipeline then runs over the unread messages of your Telegram groups (optional), with one extra
@@ -52,6 +52,8 @@ To read Telegram groups as well, create an app at <https://my.telegram.org/apps>
 | `REDIS_URL` | Redis, used for login codes and the schedule |
 | `HH_SCAN_TIMES` | Daily scan times, UTC (default `06:00,10:00`) |
 | `HH_SCAN_PAGES` | Search result pages per scan (default 10) |
+| `HABR_SCAN` | `0` turns off the Habr Career scan (on by default, no login needed) |
+| `HABR_SCAN_PAGES` | Habr Career result pages per scan, 25 vacancies each (default 10) |
 | `HH_MATCH_LIMIT` | Vacancies judged per run (default 100) |
 | `HH_FIND_CONTACTS` | `0` turns off the company contact search |
 | `TG_API_ID`, `TG_API_HASH` | Telegram account access (groups are skipped without them) |
@@ -145,6 +147,7 @@ docker compose up -d --build --remove-orphans
 | `hh/delivery.py` | Sends matches and `/review` pages |
 | `hh/messages.py` | Message texts |
 | `hh/scan.py`, `hh/client.py`, `hh/auth.py` | hh.ru: search, vacancy pages, login |
+| `hh/habr.py` | Habr Career: search and vacancy pages |
 | `hh/tg.py`, `hh/tg_setup.py` | Telegram groups (Telethon) and their setup |
 | `hh/matcher.py` | LLM: vacancy check, CV match, cover letter |
 | `hh/contacts.py` | Company contact search |
