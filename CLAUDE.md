@@ -1,10 +1,10 @@
 # vacancy-radar
 
-Telegram-controlled pipeline that watches hh.ru for job vacancies, scores them against the
+Telegram-controlled pipeline that watches hh.ru and Habr Career for job vacancies, scores them against the
 owner's CV with an LLM, and sends the matching ones to Telegram.
 
 ```
-scan hh.ru  ->  store in SQLite  ->  LLM matches against CV.txt  ->  find company contacts  ->  send to Telegram
+scan hh.ru + Habr Career  ->  store in SQLite  ->  LLM matches against CV.txt  ->  find company contacts  ->  send to Telegram
 ```
 
 The same pipeline then runs over the *unread* messages of the owner's Telegram groups (the folder `TG_FOLDER`, read with
@@ -17,6 +17,9 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
 - `hh/auth.py`: hh.ru login with an emailed one-time code; cookies/headers saved to `auth/`.
 - `hh/client.py`: hh.ru HTTP client (search, vacancy fetch); logs in on its own when credentials are missing or expired.
 - `hh/scan.py`: one scan: walk search result pages, store vacancies not seen before.
+- `hh/habr.py`: one scan of career.habr.com (public search API + vacancy pages, no login). Rows go into the same
+  `vacancies` table (Habr ids are >= 1e9, no clash with hh ids; `employer_id` stays empty), so matching, sending and
+  `/review` cover them. The search is `DEFAULT_SEARCH` there; `HABR_SCAN=0` turns it off.
 - `hh/matcher.py`: LLM (OpenAI-compatible API) checks pending vacancies against `CV.txt`, and writes cover letters.
   `Source` selects what is judged: hh.ru vacancies (`HH_SOURCE`) or Telegram messages in two steps - `TG_CLASSIFY_SOURCE`
   (is it a vacancy? no CV in the prompt; also reads out title and company) then `TG_SOURCE` (does it fit the CV?, the same
@@ -32,7 +35,8 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
   `tg_groups` (groups to search; `/delgroup` only disables a row so the folder sync does not re-add it), `tg_vacancies`
   (one row per Telegram message: `is_vacancy` = step 1, `is_matching` = step 2, then the same sent fields as hh).
 - `hh/bot.py`: aiogram Telegram bot: admin commands, outbox relay, startup wiring. Scheduled scans (`hh/scanner.py`) run daily at `HH_SCAN_TIMES` (UTC, default 06:00 and 10:00), `/check` starts one, `/review` pages through vacancies judged not matching (newest first; `/review reset` restarts).
-  After the hh.ru part of every scan (`/check` or scheduled) the Telegram groups are scanned, matched and sent the same
+  Every scan reads hh.ru, then Habr Career (`Scanner.habr_scan_fn`), then matches and sends both.
+  After that part of every scan (`/check` or scheduled) the Telegram groups are scanned, matched and sent the same
   way (`Scanner.tg_*_fn`, hh/scanner.py). `/groups`, `/addgroup [title part | id | @name | link]` (alone: lists the account's groups),
   `/delgroup <id>` (disables) manage `tg_groups`. Telegram is optional: without `TG_API_ID` / `TG_API_HASH` the bot only does hh.ru.
 - `hh/scanner.py`: the daily schedule and the steps of one run (scan -> match -> send).
@@ -47,7 +51,7 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
 
 Settings come from `.env` (template: `.env.sample`): `HH_EMAIL`, `AI_BASE_URL`, `OPENAI_KEY`,
 `OPENAI_MODEL`, `TG_BOT_TOKEN`, `TG_ADMIN_ID`, `REDIS_URL`, `HH_SCAN_TIMES`,
-`HH_SCAN_PAGES`, `HH_MATCH_LIMIT`, `HH_FIND_CONTACTS`. Optional: `HH_DB_URL`, `CV_PATH`; for Telegram groups
+`HH_SCAN_PAGES`, `HH_MATCH_LIMIT`, `HH_FIND_CONTACTS`, `HABR_SCAN`, `HABR_SCAN_PAGES`. Optional: `HH_DB_URL`, `CV_PATH`; for Telegram groups
 `TG_API_ID`, `TG_API_HASH` (from my.telegram.org/apps), `TG_FOLDER` (Telegram folder to read, e.g. `Job`), `TG_MAX_AGE_DAYS`
 (ignore unread messages older than this, default 7), `TG_MARK_READ` (default 1), `TG_SESSION`.
 

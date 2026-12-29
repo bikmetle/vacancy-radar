@@ -4,7 +4,7 @@
   message to the admin. Messages that ask for a login code are remembered by Telegram message id.
 * When the admin *replies* to such a message with a code, the code is pushed to Redis, where
   the blocked login process picks it up (see hh/bridge.py for the key layout).
-* `/check` starts a scan of hh.ru (hh/scan.py); a second scheduled task starts one daily at each
+* `/check` starts a scan of hh.ru (hh/scan.py) and Habr Career (hh/habr.py); a second scheduled task starts one daily at each
   of SCAN_TIMES (06:00 and 10:00 UTC; HH_SCAN_TIMES overrides). The scan runs in a worker thread, so the bot keeps answering - which
   is what lets the admin send a login code while the scan waits for it.
 * After every scan the new vacancies are checked against the CV by an LLM (hh/matcher.py) and
@@ -12,7 +12,7 @@
   also lists the company's contacts found on the internet (hh/contacts.py) and carries a short
   cover letter in Russian and English written by the LLM (hh/matcher.py).
 
-* After the hh.ru part of a scan, the same pipeline runs over the unread messages of the Telegram
+* After the hh.ru / Habr Career part of a scan, the same pipeline runs over the unread messages of the Telegram
   groups (hh/tg.py, read with the owner's own account through Telethon; the groups are those in the
   Telegram folder TG_FOLDER plus any added by hand). Each new message goes through two LLM steps -
   is it a vacancy at all? then does that vacancy fit the CV? - and the matching ones are sent with
@@ -42,10 +42,11 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
 from . import db
+from . import habr as hhhabr
 from . import matcher as hhmatcher
 from . import tg as hhtg
 from .bridge import CODE_MSG_TTL, CODE_RE, DEFAULT_REDIS_URL, Keys
-from .config import ConfigError, load_env
+from .config import ConfigError, env_flag, load_env
 from .delivery import review_rejected, send_matches, send_tg_matches
 from .messages import format_candidates, format_groups
 from .scanner import Scanner, scan_times, scheduled_scans
@@ -85,6 +86,11 @@ async def poll_outbox(bot, r, keys, admin_id, interval=POLL_INTERVAL):
         except Exception:
             log.exception("outbox poll failed")
         await asyncio.sleep(interval)
+
+
+def _habr_scan_job():
+    """Blocking: store new Habr Career vacancies."""
+    return hhhabr.run_job().summary()
 
 
 def _match_job():
@@ -204,7 +210,7 @@ def build_router(r, keys, admin_id, scanner=None, tg=None, session_factory=None)
 
     @router.message()
     async def on_other(message: Message):
-        await message.reply("Send /check to scan hh.ru and your Telegram groups, /review to look through the vacancies that did not match your CV, or /groups to manage the Telegram groups. To enter a login code, reply to the message that asks for it.")
+        await message.reply("Send /check to scan hh.ru, Habr Career and your Telegram groups, /review to look through the vacancies that did not match your CV, or /groups to manage the Telegram groups. To enter a login code, reply to the message that asks for it.")
 
     return router
 
@@ -233,6 +239,7 @@ async def run():
     )
     scanner = Scanner(
         bot, r, keys, admin_id, times=scan_times(),
+        habr_scan_fn=_habr_scan_job if env_flag("HABR_SCAN") else None,
         match_fn=_match_job,
         send_fn=lambda: send_matches(bot, admin_id, letter_fn=hhmatcher.cover_letter_for),
         **tg_steps,

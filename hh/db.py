@@ -2,7 +2,7 @@
 
     scraped  ->  matched against the CV  ->  sent to Telegram  ->  applied
 
-One row per hh.ru vacancy (`Vacancy`). Re-scraping a vacancy refreshes the scraped fields only; the
+One row per hh.ru or Habr Career vacancy (`Vacancy`; see hh/habr.py for why their ids cannot clash). Re-scraping a vacancy refreshes the scraped fields only; the
 match / Telegram / application fields are never overwritten by it.
 
 Typical use:
@@ -72,10 +72,10 @@ class Vacancy(Base):
     __tablename__ = "vacancies"
 
     # --- identity ---------------------------------------------------------
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)  # hh.ru vacancy id
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)  # the site's vacancy id
     url: Mapped[str] = mapped_column(String)
 
-    # --- scraped from hh.ru ----------------------------------------------
+    # --- scraped from the site -------------------------------------------
     title: Mapped[str | None] = mapped_column(String)
     description: Mapped[str | None] = mapped_column(Text)  # plain text
     employer_id: Mapped[int | None] = mapped_column(Integer)
