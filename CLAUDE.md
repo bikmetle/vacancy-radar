@@ -43,6 +43,8 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
   a post (their text is stored in `linked_text` and shown to both LLM steps). Also finds groups for `groups add`, which accepts bot chats too (a vacancy bot's digests): read like a group, never marked read; chats with people are never touched.
   `TgSource` opens one connection per operation, one at a time. Session file: `auth/telegram.session`.
 - `hh/contacts.py`: best-effort search for a company's public contacts (DuckDuckGo HTML + plain HTTP), cached in the DB.
+  The owner's ISP answers DuckDuckGo's name with a wrong address, so `.env` sets `SEARCH_DOH_URL` (the search request
+  then resolves over DNS-over-HTTPS, via `curl_cffi`). A search that does not answer is not cached.
 - `hh/db.py`: SQLAlchemy models and helpers; SQLite `vacancies.db`. Tables: `vacancies` (all job sites), `company_contacts`,
   `tg_groups` (groups to search; `groups remove` only disables a row so the folder sync does not re-add it), `tg_vacancies`
   (one row per Telegram message: `is_vacancy` = step 1, `is_matching` = step 2, then the same sent fields as hh).

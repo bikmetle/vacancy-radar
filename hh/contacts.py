@@ -6,11 +6,15 @@ No API key needed: the search is DuckDuckGo's HTML page, the rest is plain HTTP.
 accepted only when its home page mentions the company name, so a namesake is not reported.
 Results are cached per employer in the database (`db.CompanyContacts`), so a company with
 many vacancies is searched once. Everything here is best effort: a failure gives an empty
-result, never an exception, so sending vacancies to Telegram is never blocked by it.
+result (or none at all), never an exception, so sending vacancies to Telegram is never blocked by it.
+A search that did not answer is not cached, so the company is searched again next time.
 
-`HH_FIND_CONTACTS=0` turns the whole thing off.
+`HH_FIND_CONTACTS=0` turns the whole thing off. `SEARCH_DOH_URL` (a DNS-over-HTTPS server) is for
+networks whose DNS does not give the search engine's real address: the search request then looks
+it up there instead.
 """
 import logging
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
@@ -18,6 +22,8 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from curl_cffi import CurlOpt
+from curl_cffi import requests as curl_requests
 
 from . import db
 from .config import env_flag
@@ -102,11 +108,19 @@ def http_get(url, data=None):
     """Page text, or None on any failure. `data` makes it a POST (the search form)."""
     if urlparse(url).scheme not in ("http", "https"):
         return None
+    headers = {"User-Agent": USER_AGENT, "Accept-Language": "ru,en;q=0.8"}
+    doh_url = os.getenv("SEARCH_DOH_URL", "").strip()
     try:
-        r = requests.request("POST" if data else "GET", url, data=data, timeout=TIMEOUT, stream=True,
-                             headers={"User-Agent": USER_AGENT, "Accept-Language": "ru,en;q=0.8"})
-        body = r.raw.read(MAX_BYTES, decode_content=True)
+        if data and doh_url:  # curl can look the address up over HTTPS; requests cannot
+            r = curl_requests.post(url, data=data, timeout=TIMEOUT, headers=headers,
+                                   curl_options={CurlOpt.DOH_URL: doh_url})
+            body = r.content[:MAX_BYTES]
+        else:
+            r = requests.request("POST" if data else "GET", url, data=data, timeout=TIMEOUT, stream=True,
+                                 headers=headers)
+            body = r.raw.read(MAX_BYTES, decode_content=True)
         if r.status_code != 200:
+            log.info("could not fetch %s: status %s", url, r.status_code)
             return None
         return decode_body(body, r.headers.get("content-type", ""))
     except Exception as e:  # network, TLS, decoding: all mean "no page"
@@ -196,7 +210,7 @@ def extract(html, base_url):
             host, path = _host(url), urlparse(url).path
             for kind, hosts, prefix in SOCIALS:
                 if _host_is(host, hosts) and path.strip("/") and (not prefix or path.startswith(prefix)) \
-                        and not re.match(r"/(share|intent|sharer|login)", path):
+                        and not re.match(r"/(share|intent|sharer|login|i/)", path):
                     add(socials.setdefault(kind, []), url.split("?")[0].rstrip("/"))
 
     for tag in soup(["script", "style", "noscript"]):
@@ -227,13 +241,19 @@ def contact_page_links(html, base_url):
 # --- the search -------------------------------------------------------------
 
 def find_contacts(name, get=None):
-    """Contacts of the company called `name`. Never raises; empty Contacts when nothing is found."""
+    """Contacts of the company called `name`. Never raises.
+
+    Empty Contacts when nothing is found; None when the search itself did not answer.
+    """
     get = get or http_get
     contacts = Contacts()
     if not name_tokens(name):
         return contacts
     try:
-        results = search_results(get(SEARCH_URL, {"q": f"{name} официальный сайт контакты"}))
+        page = get(SEARCH_URL, {"q": f"{name} официальный сайт контакты"})
+        if page is None:
+            return None
+        results = search_results(page)
         _read_site(name, results, contacts, get)
         _add_social_results(name, results, contacts)
     except Exception:
@@ -299,7 +319,10 @@ def employer_key(vacancy):
 
 
 def contacts_for_company(session_factory, key, name, get=None):
-    """Contacts of the company `name`, from the cache (under `key`) or searched now (blocking). None if disabled."""
+    """Contacts of the company `name`, from the cache (under `key`) or searched now (blocking).
+
+    None if disabled or the search did not answer.
+    """
     if not enabled() or not key or not name:
         return None
     with session_factory() as session:
@@ -310,6 +333,8 @@ def contacts_for_company(session_factory, key, name, get=None):
                 return Contacts.from_dict(cached.data)
 
     contacts = find_contacts(name, get)
+    if contacts is None:
+        return None
     with session_factory() as session:
         db.save_company_contacts(session, key, name, asdict(contacts) if contacts else None)
         session.commit()

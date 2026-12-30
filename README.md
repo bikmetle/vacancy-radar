@@ -65,6 +65,7 @@ To read Telegram groups as well, create an app at <https://my.telegram.org/apps>
 | `HABR_SCAN_PAGES` | Habr Career result pages per scan, 25 vacancies each (default 10) |
 | `HH_MATCH_LIMIT` | Vacancies judged per run (default 100) |
 | `HH_FIND_CONTACTS` | `0` turns off the company contact search |
+| `SEARCH_DOH_URL` | DNS-over-HTTPS server for the contact search, for networks whose DNS blocks DuckDuckGo |
 | `FG_SCAN` | `0` turns off the founditgulf.com search (no account needed for it) |
 | `FG_QUERY` | founditgulf search words (default `python`) |
 | `FG_LOCATIONS` | Cities, countries or `Remote`, comma-separated (default: any) |

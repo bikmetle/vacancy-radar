@@ -6,6 +6,8 @@ from sqlalchemy.orm import sessionmaker
 from hh import messages
 from hh import contacts, db
 
+REAL_HTTP_GET = contacts.http_get  # taken before conftest takes the tests offline
+
 SEARCH_HTML = """
 <div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fhh.ru%2Femployer%2F5&rut=x">Ромашка - hh.ru</a></div>
 <div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.romashka-soft.ru%2Fabout%2F&rut=x">Ромашка Софт - о компании</a></div>
@@ -41,6 +43,9 @@ WEB = {
 }
 
 
+NO_RESULTS = {contacts.SEARCH_URL: "<html>nothing</html>"}
+
+
 class TestParsing:
     def test_search_results_decode_redirects_and_skip_junk(self):
         urls = [u for u, _ in contacts.search_results(SEARCH_HTML)]
@@ -62,6 +67,10 @@ class TestParsing:
     def test_extract_ignores_share_links_and_images(self):
         emails, phones, socials = contacts.extract(HOME, "https://x.ru/")
         assert emails == [] and socials == {"vk": ["https://vk.com/romashka_soft"]}
+
+    def test_extract_ignores_a_sites_own_pages(self):
+        html = '<a href="https://x.com/i/flow/login">x</a><a href="https://x.com/acme">x</a>'
+        assert contacts.extract(html, "https://x.ru/")[2] == {"twitter": ["https://x.com/acme"]}
 
     def test_contact_page_links_same_site_best_first(self):
         html = '<a href="/about">About</a><a href="/contacts">x</a><a href="https://other.ru/contacts">o</a>'
@@ -90,8 +99,9 @@ class TestFindContacts:
         contacts.find_contacts("Ромашка Софт", get)
         assert "https://hh.ru/" not in get.calls
 
-    def test_search_down_gives_empty_result(self):
-        result = contacts.find_contacts("Ромашка Софт", fake_web({}))
+    def test_search_down_is_not_the_same_as_nothing_found(self):
+        assert contacts.find_contacts("Ромашка Софт", fake_web({})) is None
+        result = contacts.find_contacts("Ромашка Софт", fake_web(NO_RESULTS))
         assert not result and result.lines() == []
 
     def test_a_crash_inside_is_swallowed(self):
@@ -137,7 +147,7 @@ class TestForVacancy:
 
     def test_empty_result_is_cached_but_retried_sooner(self, factory):
         add(factory)
-        get = fake_web({})
+        get = fake_web(NO_RESULTS)
         assert not contacts.contacts_for_vacancy(factory, 1, get)
         n = len(get.calls)
         contacts.contacts_for_vacancy(factory, 1, get)
@@ -147,6 +157,13 @@ class TestForVacancy:
             s.commit()
         contacts.contacts_for_vacancy(factory, 1, get)
         assert len(get.calls) > n
+
+    def test_a_failed_search_is_not_cached(self, factory):
+        add(factory)
+        assert contacts.contacts_for_vacancy(factory, 1, fake_web({})) is None
+        with factory() as s:
+            assert db.get_company_contacts(s, "hh:5") is None
+        assert contacts.contacts_for_vacancy(factory, 1, fake_web(WEB)).website
 
     def test_stale_found_result_is_refreshed(self, factory):
         add(factory)
@@ -240,3 +257,27 @@ class TestDecodeBody:
     def test_undeclared_cp1251_is_recognised_and_garbage_does_not_raise(self):
         assert contacts.decode_body(self.TEXT.encode("cp1251"), "text/html") == self.TEXT
         assert contacts.decode_body(b"\xff\xfe\x98", "text/html; charset=nonsense")
+
+
+class TestSearchRequest:
+    """`http_get` for the search form, with and without SEARCH_DOH_URL."""
+
+    class Answer:
+        status_code, headers, content = 200, {"content-type": "text/html; charset=utf-8"}, b"<html>ok</html>"
+
+    def test_looks_the_address_up_over_https_when_set(self, monkeypatch):
+        calls = []
+        monkeypatch.setenv("SEARCH_DOH_URL", "https://dns.example/dns-query")
+        monkeypatch.setattr(contacts.curl_requests, "post",
+                            lambda url, **kw: calls.append((url, kw)) or self.Answer())
+        assert REAL_HTTP_GET(contacts.SEARCH_URL, {"q": "x"}) == "<html>ok</html>"
+        url, kwargs = calls[0]
+        assert url == contacts.SEARCH_URL and kwargs["data"] == {"q": "x"}
+        assert kwargs["curl_options"] == {contacts.CurlOpt.DOH_URL: "https://dns.example/dns-query"}
+
+    def test_a_refused_search_is_a_failure(self, monkeypatch):
+        answer = self.Answer()
+        answer.status_code = 202  # DuckDuckGo's "are you a robot" page
+        monkeypatch.setenv("SEARCH_DOH_URL", "https://dns.example/dns-query")
+        monkeypatch.setattr(contacts.curl_requests, "post", lambda url, **kw: answer)
+        assert REAL_HTTP_GET(contacts.SEARCH_URL, {"q": "x"}) is None
