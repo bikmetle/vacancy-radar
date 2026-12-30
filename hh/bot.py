@@ -9,6 +9,7 @@
   is what lets the admin send a login code while the scan waits for it.
 * The same scan then searches founditgulf.com (hh/foundit.py, no login); its jobs are stored with
   the hh.ru ones and go through the same steps below. `FG_SCAN=0` turns it off.
+* bayt.com (hh/bayt.py) is searched the same way, only with `BAYT_SCAN=1`.
 * After every scan the new vacancies are checked against the CV by an LLM (hh/matcher.py) and
   the ones that match are sent to the admin, then marked as sent in the database. Each message
   also lists the company's contacts found on the internet (hh/contacts.py) and carries a short
@@ -44,6 +45,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
 from . import db
+from . import bayt as hhbayt
 from . import foundit as hhfoundit
 from . import habr as hhhabr
 from . import matcher as hhmatcher
@@ -110,6 +112,11 @@ def _tg_match_job():
 def _fg_job():
     """Blocking: search founditgulf.com; returns a summary."""
     return hhfoundit.run_job().summary()
+
+
+def _bayt_job():
+    """Blocking: search bayt.com; returns a summary."""
+    return hhbayt.run_job().summary()
 
 
 async def _tg_scan(tg):
@@ -249,6 +256,7 @@ async def run():
         bot, r, keys, admin_id, times=scan_times(),
         habr_scan_fn=_habr_scan_job if env_flag("HABR_SCAN") else None,
         fg_scan_fn=_fg_job if env_flag("FG_SCAN") else None,
+        bayt_scan_fn=_bayt_job if os.getenv("BAYT_SCAN", "").strip() == "1" else None,
         match_fn=_match_job,
         send_fn=lambda: send_matches(bot, admin_id, letter_fn=hhmatcher.cover_letter_for),
         **tg_steps,

@@ -2,7 +2,8 @@
 
     scraped  ->  matched against the CV  ->  sent to Telegram  ->  applied
 
-One row per hh.ru, Habr Career or founditgulf vacancy (`Vacancy`; Habr ids are >= 1e9 and founditgulf ids negative, so they cannot clash).
+One row per hh.ru, Habr Career, founditgulf or bayt vacancy (`Vacancy`; Habr ids are >= 1e9, bayt ids >= 2e9 and
+founditgulf ids negative, so they cannot clash).
 Re-scraping a vacancy refreshes the scraped fields only; the
 match / Telegram / application fields are never overwritten by it.
 
@@ -73,7 +74,7 @@ class Vacancy(Base):
     __tablename__ = "vacancies"
 
     # --- identity ---------------------------------------------------------
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)  # the site's vacancy id; -id for founditgulf
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)  # the site's vacancy id; -id for founditgulf, 2e9 + id for bayt
     url: Mapped[str] = mapped_column(String)
 
     # --- scraped from the site -------------------------------------------

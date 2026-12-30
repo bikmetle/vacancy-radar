@@ -23,6 +23,11 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
 - `hh/foundit.py`: founditgulf.com search, anonymous (no login): JSON search API, then the JobPosting of each new job
   page. Reuses the loop of `scan.scan()`; rows go into `vacancies` under the **negative** site job id, so matching,
   sending and `/review` are shared with hh.ru. Runs after the hh.ru and Habr Career scans (also when those failed).
+- `hh/bayt.py`: bayt.com search per country (HTML result pages, then the job panel JSON of each new job). Reuses the
+  loop of `scan.scan()`; rows go into `vacancies` under 2e9 + job id. Cloudflare answers plain requests with a bot
+  check (403), so it uses `curl_cffi` with a Firefox fingerprint, anonymously; off unless `BAYT_SCAN=1`. Checked live
+  (2026-12-30): a search page loads with that fingerprint. Not checked live: job panels, page 2, the VPS. Parsing was
+  built from the captures in `.local/bayt`.
 - `hh/matcher.py`: LLM (OpenAI-compatible API) checks pending vacancies against `CV.txt`, and writes cover letters.
   `Source` selects what is judged: hh.ru vacancies (`HH_SOURCE`) or Telegram messages in two steps - `TG_CLASSIFY_SOURCE`
   (is it a vacancy? no CV in the prompt; also reads out title and company) then `TG_SOURCE` (does it fit the CV?, the same
@@ -56,7 +61,9 @@ Settings come from `.env` (template: `.env.sample`): `HH_EMAIL`, `AI_BASE_URL`, 
 `OPENAI_MODEL`, `TG_BOT_TOKEN`, `TG_ADMIN_ID`, `REDIS_URL`, `HH_SCAN_TIMES`,
 `HH_SCAN_PAGES`, `HH_MATCH_LIMIT`, `HH_FIND_CONTACTS`, `HABR_SCAN`, `HABR_SCAN_PAGES`. Optional: `HH_DB_URL`, `CV_PATH`; for founditgulf
 `FG_SCAN` (default 1), `FG_QUERY` (default `python`), `FG_LOCATIONS`, `FG_EXPERIENCE` (comma-separated, empty = any),
-`FG_FRESHNESS_DAYS` (default 3), `FG_SCAN_PAGES` (default 10); for Telegram groups
+`FG_FRESHNESS_DAYS` (default 3), `FG_SCAN_PAGES` (default 10); for bayt.com
+`BAYT_SCAN` (default 0), `BAYT_QUERY` (default `python`), `BAYT_LOCATIONS` (default `uae,saudi-arabia,qatar,oman`),
+`BAYT_FRESHNESS_DAYS` (1, 7 or 30; default 7), `BAYT_SCAN_PAGES` (default 5); for Telegram groups
 `TG_API_ID`, `TG_API_HASH` (from my.telegram.org/apps), `TG_FOLDER` (Telegram folder to read, e.g. `Job`), `TG_MAX_AGE_DAYS`
 (ignore unread messages older than this, default 7), `TG_MARK_READ` (default 1), `TG_SESSION`.
 

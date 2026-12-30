@@ -1,4 +1,4 @@
-"""When scans run, and what one run does: scan (hh.ru, Habr Career, founditgulf) -> CV match -> send, then the same for Telegram."""
+"""When scans run, and what one run does: scan (hh.ru, Habr Career, founditgulf, bayt) -> CV match -> send, then the same for Telegram."""
 import asyncio
 import logging
 import os
@@ -43,8 +43,8 @@ class Scanner:
     Each run is: scan -> report -> `match_fn` (blocking, run in a thread; returns a summary
     or "") -> report -> `send_fn` (async; sends the matches). The last two are optional and
     off unless given. The whole run counts as one scan: no second one starts meanwhile.
-    `habr_scan_fn` (Habr Career) and then `fg_scan_fn` (founditgulf), both blocking and returning a
-    summary or "", are optional too and run right after the hh.ru scan: their vacancies share the
+    `habr_scan_fn` (Habr Career), `fg_scan_fn` (founditgulf) and `bayt_scan_fn` (bayt.com), all blocking
+    and returning a summary or "", are optional too and run in that order right after the hh.ru scan: their vacancies share the
     table, so the same matching and sending covers them.
 
     When the job sites are done, the Telegram groups get the same treatment: `tg_scan_fn`
@@ -54,12 +54,12 @@ class Scanner:
 
     def __init__(self, bot, r, keys, admin_id, scan_fn=None, times=None,
                  match_fn=None, send_fn=None, tg_scan_fn=None, tg_match_fn=None, tg_send_fn=None,
-                 habr_scan_fn=None, fg_scan_fn=None, clock=time.time):
+                 habr_scan_fn=None, fg_scan_fn=None, bayt_scan_fn=None, clock=time.time):
         self.bot, self.r, self.keys, self.admin_id = bot, r, keys, admin_id
         self.scan_fn = scan_fn or (lambda: hhscan.run_job().summary())  # blocking; run in a thread
         self.habr_scan_fn = habr_scan_fn
         self.match_fn, self.send_fn = match_fn, send_fn
-        self.fg_scan_fn = fg_scan_fn
+        self.fg_scan_fn, self.bayt_scan_fn = fg_scan_fn, bayt_scan_fn
         self.tg_scan_fn, self.tg_match_fn, self.tg_send_fn = tg_scan_fn, tg_match_fn, tg_send_fn
         self.times = times or parse_scan_times(SCAN_TIMES)
         self.clock = clock
@@ -107,6 +107,8 @@ class Scanner:
                 await self._step("Habr Career", lambda: asyncio.to_thread(self.habr_scan_fn), failure="Habr Career scan")
             if self.fg_scan_fn is not None:
                 await self._step(label, lambda: asyncio.to_thread(self.fg_scan_fn), failure="founditgulf scan")
+            if self.bayt_scan_fn is not None:
+                await self._step(label, lambda: asyncio.to_thread(self.bayt_scan_fn), failure="bayt scan")
             await self._match_and_send()
             await self._tg_scan_match_send()
         finally:

@@ -61,6 +61,9 @@ To read Telegram groups as well, create an app at <https://my.telegram.org/apps>
 | `FG_LOCATIONS` | Cities, countries or `Remote`, comma-separated (default: any) |
 | `FG_EXPERIENCE` | Years of experience, comma-separated, e.g. `3,4,5` (default: any) |
 | `FG_FRESHNESS_DAYS`, `FG_SCAN_PAGES` | Only jobs this recent (default 3), 20 per page (default 10 pages) |
+| `BAYT_SCAN` | `1` turns on the bayt.com search (off by default: it gets past the site's bot check by looking like a browser, so bayt.com may block your IP) |
+| `BAYT_QUERY`, `BAYT_LOCATIONS` | Search words (default `python`), countries as in the site's URLs (default `uae,saudi-arabia,qatar,oman`) |
+| `BAYT_FRESHNESS_DAYS`, `BAYT_SCAN_PAGES` | 1, 7 (default) or 30 days; result pages per country (default 5) |
 | `TG_API_ID`, `TG_API_HASH` | Telegram account access (groups are skipped without them) |
 | `TG_FOLDER` | Telegram folder whose groups are read |
 | `TG_MAX_AGE_DAYS` | Ignore unread messages older than this (default 7) |
@@ -153,6 +156,7 @@ docker compose up -d --build --remove-orphans
 | `hh/messages.py` | Message texts |
 | `hh/scan.py`, `hh/client.py`, `hh/auth.py` | hh.ru: search, vacancy pages, login |
 | `hh/habr.py` | Habr Career: search and vacancy pages |
+| `hh/bayt.py` | bayt.com: search and job panels |
 | `hh/tg.py`, `hh/tg_setup.py` | Telegram groups (Telethon) and their setup |
 | `hh/matcher.py` | LLM: vacancy check, CV match, cover letter |
 | `hh/contacts.py` | Company contact search |
