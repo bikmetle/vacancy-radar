@@ -16,3 +16,4 @@ caddy
 README.md
 test.py
 auto-apply.py
+*.har

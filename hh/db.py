@@ -2,7 +2,8 @@
 
     scraped  ->  matched against the CV  ->  sent to Telegram  ->  applied
 
-One row per hh.ru or Habr Career vacancy (`Vacancy`; see hh/habr.py for why their ids cannot clash). Re-scraping a vacancy refreshes the scraped fields only; the
+One row per hh.ru, Habr Career or founditgulf vacancy (`Vacancy`; Habr ids are >= 1e9 and founditgulf ids negative, so they cannot clash).
+Re-scraping a vacancy refreshes the scraped fields only; the
 match / Telegram / application fields are never overwritten by it.
 
 Typical use:
@@ -72,7 +73,7 @@ class Vacancy(Base):
     __tablename__ = "vacancies"
 
     # --- identity ---------------------------------------------------------
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)  # the site's vacancy id
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)  # the site's vacancy id; -id for founditgulf
     url: Mapped[str] = mapped_column(String)
 
     # --- scraped from the site -------------------------------------------
@@ -91,7 +92,7 @@ class Vacancy(Base):
     employment_type: Mapped[list | None] = mapped_column(JSON)  # ["FULL_TIME"]
     work_formats: Mapped[list | None] = mapped_column(JSON)  # ["REMOTE", "HYBRID"]
     key_skills: Mapped[list | None] = mapped_column(JSON)
-    contacts: Mapped[dict | None] = mapped_column(JSON)  # recruiter name / email / phones, if known
+    contacts: Mapped[dict | None] = mapped_column(JSON)  # hh: recruiter name / email / phones; founditgulf: apply_url
     published_at: Mapped[datetime | None] = mapped_column(DateTime)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime)
     search_query: Mapped[str | None] = mapped_column(String)  # query that first found it

@@ -619,6 +619,30 @@ class TestScannerWithMatching:
         kw.setdefault("scan_fn", lambda: "2 new")
         return hhscanner.Scanner(bot, async_redis, keys, ADMIN, **kw), bot
 
+    def test_founditgulf_is_searched_before_matching(self, async_redis, keys):
+        order = []
+        scanner, bot = self.make(
+            async_redis, keys,
+            scan_fn=lambda: order.append("hh") or "scanned",
+            fg_scan_fn=lambda: order.append("fg") or "2 new",
+            match_fn=lambda: order.append("match") or "",
+        )
+        asyncio.run(scanner.run("Scan"))
+        assert order == ["hh", "fg", "match"]
+        assert [text for _, text in bot.sent] == ["Scan: scanned", "Scan: 2 new"]
+
+    def test_a_failed_founditgulf_search_is_reported_and_matching_still_runs(self, async_redis, keys):
+        order = []
+
+        def broken():
+            raise RuntimeError("status 403")
+
+        scanner, bot = self.make(async_redis, keys, scan_fn=lambda: "scanned", fg_scan_fn=broken,
+                                 match_fn=lambda: order.append("match") or "")
+        asyncio.run(scanner.run("Scan"))
+        assert order == ["match"]
+        assert "founditgulf scan failed: status 403" in [text for _, text in bot.sent]
+
     def test_scan_then_matching_then_sending_in_order(self, async_redis, keys):
         order = []
 

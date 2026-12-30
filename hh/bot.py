@@ -7,12 +7,14 @@
 * `/check` starts a scan of hh.ru (hh/scan.py) and Habr Career (hh/habr.py); a second scheduled task starts one daily at each
   of SCAN_TIMES (06:00 and 10:00 UTC; HH_SCAN_TIMES overrides). The scan runs in a worker thread, so the bot keeps answering - which
   is what lets the admin send a login code while the scan waits for it.
+* The same scan then searches founditgulf.com (hh/foundit.py, no login); its jobs are stored with
+  the hh.ru ones and go through the same steps below. `FG_SCAN=0` turns it off.
 * After every scan the new vacancies are checked against the CV by an LLM (hh/matcher.py) and
   the ones that match are sent to the admin, then marked as sent in the database. Each message
   also lists the company's contacts found on the internet (hh/contacts.py) and carries a short
   cover letter in Russian and English written by the LLM (hh/matcher.py).
 
-* After the hh.ru / Habr Career part of a scan, the same pipeline runs over the unread messages of the Telegram
+* After the job sites, the same pipeline runs over the unread messages of the Telegram
   groups (hh/tg.py, read with the owner's own account through Telethon; the groups are those in the
   Telegram folder TG_FOLDER plus any added by hand). Each new message goes through two LLM steps -
   is it a vacancy at all? then does that vacancy fit the CV? - and the matching ones are sent with
@@ -42,6 +44,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
 from . import db
+from . import foundit as hhfoundit
 from . import habr as hhhabr
 from . import matcher as hhmatcher
 from . import tg as hhtg
@@ -102,6 +105,11 @@ def _match_job():
 def _tg_match_job():
     """Blocking: sort new Telegram messages (vacancy or not), then match the vacancies; '' when there was nothing to do."""
     return hhmatcher.run_tg_job().summary()
+
+
+def _fg_job():
+    """Blocking: search founditgulf.com; returns a summary."""
+    return hhfoundit.run_job().summary()
 
 
 async def _tg_scan(tg):
@@ -210,7 +218,7 @@ def build_router(r, keys, admin_id, scanner=None, tg=None, session_factory=None)
 
     @router.message()
     async def on_other(message: Message):
-        await message.reply("Send /check to scan hh.ru, Habr Career and your Telegram groups, /review to look through the vacancies that did not match your CV, or /groups to manage the Telegram groups. To enter a login code, reply to the message that asks for it.")
+        await message.reply("Send /check to scan hh.ru, Habr Career, founditgulf and your Telegram groups, /review to look through the vacancies that did not match your CV, or /groups to manage the Telegram groups. To enter a login code, reply to the message that asks for it.")
 
     return router
 
@@ -240,6 +248,7 @@ async def run():
     scanner = Scanner(
         bot, r, keys, admin_id, times=scan_times(),
         habr_scan_fn=_habr_scan_job if env_flag("HABR_SCAN") else None,
+        fg_scan_fn=_fg_job if env_flag("FG_SCAN") else None,
         match_fn=_match_job,
         send_fn=lambda: send_matches(bot, admin_id, letter_fn=hhmatcher.cover_letter_for),
         **tg_steps,

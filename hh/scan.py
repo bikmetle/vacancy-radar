@@ -28,17 +28,18 @@ class ScanResult:
     failed: int = 0
     pending_match: int = 0
     seconds: float = 0.0
+    source: str = "hh.ru"
 
     def summary(self):
         return (
-            f"hh.ru scan finished in {self.seconds:.0f}s: {self.pages} pages, "
+            f"{self.source} scan finished in {self.seconds:.0f}s: {self.pages} pages, "
             f"{self.found} vacancies found, {self.new} new, {self.known} already known, "
             f"{self.failed} failed. {self.pending_match} waiting for CV match."
         )
 
 
 def scan(hh, session_factory=None, max_pages=DEFAULT_MAX_PAGES, delay=DEFAULT_DELAY,
-         search=None, sleep=time.sleep):
+         search=None, sleep=time.sleep, source="hh.ru"):
     """Store new vacancies from the search results; returns a ScanResult.
 
     Raises whatever the search request raises (network error, expired login, ...).
@@ -48,7 +49,7 @@ def scan(hh, session_factory=None, max_pages=DEFAULT_MAX_PAGES, delay=DEFAULT_DE
     search = search or {}
     query = search.get("text", DEFAULT_SEARCH["text"])
     started = time.monotonic()
-    result = ScanResult()
+    result = ScanResult(source=source)
 
     ids = []
     session_id = None  # from page 0; the site sends it back on every following page

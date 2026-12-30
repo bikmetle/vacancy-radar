@@ -62,7 +62,9 @@ def format_match(v, contacts=None, letter=None):
     `letter` is a (russian, english) cover letter (see `_message`).
     """
     verdict = f"{_score(v)}: {v.match_reason or ''}".strip()
-    return _message([_facts(v), verdict, format_contacts(contacts), v.url], letter)
+    apply_url = (v.contacts or {}).get("apply_url")
+    apply = f"Apply: {apply_url}" if apply_url and apply_url != v.url else ""
+    return _message([_facts(v), verdict, format_contacts(contacts), apply, v.url], letter)
 
 
 POST_EXCERPT = 700  # characters of the original Telegram post shown in a message

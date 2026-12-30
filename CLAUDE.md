@@ -1,10 +1,10 @@
 # vacancy-radar
 
-Telegram-controlled pipeline that watches hh.ru and Habr Career for job vacancies, scores them against the
-owner's CV with an LLM, and sends the matching ones to Telegram.
+Telegram-controlled pipeline that watches hh.ru, Habr Career and founditgulf.com for job vacancies, scores them
+against the owner's CV with an LLM, and sends the matching ones to Telegram.
 
 ```
-scan hh.ru + Habr Career  ->  store in SQLite  ->  LLM matches against CV.txt  ->  find company contacts  ->  send to Telegram
+scan hh.ru + Habr Career + founditgulf  ->  store in SQLite  ->  LLM matches against CV.txt  ->  find company contacts  ->  send to Telegram
 ```
 
 The same pipeline then runs over the *unread* messages of the owner's Telegram groups (the folder `TG_FOLDER`, read with
@@ -20,6 +20,9 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
 - `hh/habr.py`: one scan of career.habr.com (public search API + vacancy pages, no login). Rows go into the same
   `vacancies` table (Habr ids are >= 1e9, no clash with hh ids; `employer_id` stays empty), so matching, sending and
   `/review` cover them. The search is `DEFAULT_SEARCH` there; `HABR_SCAN=0` turns it off.
+- `hh/foundit.py`: founditgulf.com search, anonymous (no login): JSON search API, then the JobPosting of each new job
+  page. Reuses the loop of `scan.scan()`; rows go into `vacancies` under the **negative** site job id, so matching,
+  sending and `/review` are shared with hh.ru. Runs after the hh.ru and Habr Career scans (also when those failed).
 - `hh/matcher.py`: LLM (OpenAI-compatible API) checks pending vacancies against `CV.txt`, and writes cover letters.
   `Source` selects what is judged: hh.ru vacancies (`HH_SOURCE`) or Telegram messages in two steps - `TG_CLASSIFY_SOURCE`
   (is it a vacancy? no CV in the prompt; also reads out title and company) then `TG_SOURCE` (does it fit the CV?, the same
@@ -31,7 +34,7 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
   a post (their text is stored in `linked_text` and shown to both LLM steps). Also finds groups for `/addgroup`, which accepts bot chats too (a vacancy bot's digests): read like a group, never marked read; chats with people are never touched.
   `TgSource` opens one connection per operation, one at a time. Session file: `auth/telegram.session`.
 - `hh/contacts.py`: best-effort search for a company's public contacts (DuckDuckGo HTML + plain HTTP), cached in the DB.
-- `hh/db.py`: SQLAlchemy models and helpers; SQLite `vacancies.db`. Tables: `vacancies` (hh.ru), `company_contacts`,
+- `hh/db.py`: SQLAlchemy models and helpers; SQLite `vacancies.db`. Tables: `vacancies` (hh.ru, Habr Career, founditgulf), `company_contacts`,
   `tg_groups` (groups to search; `/delgroup` only disables a row so the folder sync does not re-add it), `tg_vacancies`
   (one row per Telegram message: `is_vacancy` = step 1, `is_matching` = step 2, then the same sent fields as hh).
 - `hh/bot.py`: aiogram Telegram bot: admin commands, outbox relay, startup wiring. Scheduled scans (`hh/scanner.py`) run daily at `HH_SCAN_TIMES` (UTC, default 06:00 and 10:00), `/check` starts one, `/review` pages through vacancies judged not matching (newest first; `/review reset` restarts).
@@ -51,7 +54,9 @@ Telethon as the owner's own account), in two LLM steps: is the message a vacancy
 
 Settings come from `.env` (template: `.env.sample`): `HH_EMAIL`, `AI_BASE_URL`, `OPENAI_KEY`,
 `OPENAI_MODEL`, `TG_BOT_TOKEN`, `TG_ADMIN_ID`, `REDIS_URL`, `HH_SCAN_TIMES`,
-`HH_SCAN_PAGES`, `HH_MATCH_LIMIT`, `HH_FIND_CONTACTS`, `HABR_SCAN`, `HABR_SCAN_PAGES`. Optional: `HH_DB_URL`, `CV_PATH`; for Telegram groups
+`HH_SCAN_PAGES`, `HH_MATCH_LIMIT`, `HH_FIND_CONTACTS`, `HABR_SCAN`, `HABR_SCAN_PAGES`. Optional: `HH_DB_URL`, `CV_PATH`; for founditgulf
+`FG_SCAN` (default 1), `FG_QUERY` (default `python`), `FG_LOCATIONS`, `FG_EXPERIENCE` (comma-separated, empty = any),
+`FG_FRESHNESS_DAYS` (default 3), `FG_SCAN_PAGES` (default 10); for Telegram groups
 `TG_API_ID`, `TG_API_HASH` (from my.telegram.org/apps), `TG_FOLDER` (Telegram folder to read, e.g. `Job`), `TG_MAX_AGE_DAYS`
 (ignore unread messages older than this, default 7), `TG_MARK_READ` (default 1), `TG_SESSION`.
 

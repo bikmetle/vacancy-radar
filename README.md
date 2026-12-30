@@ -1,10 +1,10 @@
 # vacancy-radar
 
-A Telegram bot that watches [hh.ru](https://hh.ru), [Habr Career](https://career.habr.com) and your Telegram job groups, asks an LLM which
-vacancies fit your CV, and sends you the ones that do, with company contacts and a draft cover letter.
+A Telegram bot that watches [hh.ru](https://hh.ru), [Habr Career](https://career.habr.com), [founditgulf.com](https://www.founditgulf.com)
+and your Telegram job groups, asks an LLM which vacancies fit your CV, and sends you the ones that do, with company contacts and a draft cover letter.
 
 ```
-scan hh.ru + Habr Career  ->  store in SQLite  ->  LLM matches against CV.txt  ->  find company contacts  ->  send to Telegram
+scan hh.ru + Habr Career + founditgulf  ->  store in SQLite  ->  LLM matches against CV.txt  ->  find company contacts  ->  send to Telegram
 ```
 
 The same pipeline then runs over the unread messages of your Telegram groups (optional), with one extra
@@ -56,6 +56,11 @@ To read Telegram groups as well, create an app at <https://my.telegram.org/apps>
 | `HABR_SCAN_PAGES` | Habr Career result pages per scan, 25 vacancies each (default 10) |
 | `HH_MATCH_LIMIT` | Vacancies judged per run (default 100) |
 | `HH_FIND_CONTACTS` | `0` turns off the company contact search |
+| `FG_SCAN` | `0` turns off the founditgulf.com search (no account needed for it) |
+| `FG_QUERY` | founditgulf search words (default `python`) |
+| `FG_LOCATIONS` | Cities, countries or `Remote`, comma-separated (default: any) |
+| `FG_EXPERIENCE` | Years of experience, comma-separated, e.g. `3,4,5` (default: any) |
+| `FG_FRESHNESS_DAYS`, `FG_SCAN_PAGES` | Only jobs this recent (default 3), 20 per page (default 10 pages) |
 | `TG_API_ID`, `TG_API_HASH` | Telegram account access (groups are skipped without them) |
 | `TG_FOLDER` | Telegram folder whose groups are read |
 | `TG_MAX_AGE_DAYS` | Ignore unread messages older than this (default 7) |
