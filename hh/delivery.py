@@ -1,4 +1,4 @@
-"""Getting vacancies to the admin: new matches (hh.ru and Telegram) and the /review pages.
+"""Getting vacancies to the admin: new matches (job sites and Telegram) and the `review` pages.
 
 A vacancy is marked as sent (or the review cursor moved) only once Telegram accepted the message.
 """
@@ -15,13 +15,14 @@ log = logging.getLogger(__name__)
 
 MATCH_SEND_LIMIT = 50  # matches sent per run; the rest stay unsent and go out next time
 MATCH_SEND_PAUSE = 1.0  # seconds between messages (Telegram throttles a chat to about 1/s)
-REVIEW_PAGE_SIZE = 5  # rejected vacancies shown per /review
+REVIEW_PAGE_SIZE = 5  # rejected vacancies shown per `review`
+REVIEW_CURSOR = "review_cursor"  # its key in the `state` table
 REVIEW_PAUSE = 0.5  # seconds between those messages
 
 
-async def read_review_cursor(r, keys):
-    """Where /review stopped: `(datetime, id)`, or None to start from the newest."""
-    raw = await r.get(keys.review_cursor)
+def read_review_cursor(session):
+    """Where `review` stopped: `(datetime, id)`, or None to start from the newest."""
+    raw = db.get_state(session, REVIEW_CURSOR)
     if not raw:
         return None
     try:
@@ -32,38 +33,44 @@ async def read_review_cursor(r, keys):
         return None
 
 
-async def review_rejected(bot, r, keys, admin_id, session_factory=None, size=REVIEW_PAGE_SIZE,
+async def review_rejected(bot, admin_id, session_factory=None, size=REVIEW_PAGE_SIZE,
                           pause=REVIEW_PAUSE, restart=False):
     """Send the next page of not-matching vacancies, newest to oldest, and move the cursor.
 
     The cursor advances only past messages Telegram accepted. Returns a status line for the admin.
     """
     factory = session_factory or db.Session
-    if restart:
-        await r.delete(keys.review_cursor)
-    after = await read_review_cursor(r, keys)
 
     def load():
         with factory() as session:
-            return db.rejected_page(session, after, size)
+            if restart:
+                db.set_state(session, REVIEW_CURSOR, None)
+                session.commit()
+            after = read_review_cursor(session)
+            return after, db.rejected_page(session, after, size)
 
-    page, remaining = await asyncio.to_thread(load)
+    def move(vacancy):
+        at, vid = db.review_position(vacancy)
+        with factory() as session:
+            db.set_state(session, REVIEW_CURSOR, json.dumps({"at": at.isoformat(), "id": vid}))
+            session.commit()
+
+    after, (page, remaining) = await asyncio.to_thread(load)
     if not page:
         if after is None:
             return "No rejected vacancies yet."
-        return "That was the last one. /review reset starts again from the newest."
+        return "That was the last one. `python -m hh review --reset` starts again from the newest."
     for i, vacancy in enumerate(page):
         try:
             await bot.send_message(admin_id, format_rejected(vacancy))
         except Exception:
             log.exception("could not send vacancy %s for review", vacancy.id)
-            return "Could not send a vacancy; /review continues from there."
-        at, vid = db.review_position(vacancy)
-        await r.set(keys.review_cursor, json.dumps({"at": at.isoformat(), "id": vid}))
+            return "Could not send a vacancy; `python -m hh review` continues from there."
+        await asyncio.to_thread(move, vacancy)
         if pause and i < len(page) - 1:
             await asyncio.sleep(pause)
-    return f"{remaining} older not matching left. /review for more." if remaining else \
-        "That was the last one. /review reset starts again from the newest."
+    return f"{remaining} older not matching left. `python -m hh review` for more." if remaining else \
+        "That was the last one. `python -m hh review --reset` starts again from the newest."
 
 
 async def _send_unsent(bot, admin_id, factory, limit, pause, letter_fn, *,

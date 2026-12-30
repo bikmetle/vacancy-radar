@@ -9,7 +9,7 @@ ENV_PATH = PROJECT_ROOT / ".env"
 
 
 class ConfigError(Exception):
-    """A setting the bot needs is missing or unusable."""
+    """A setting the program needs is missing or unusable."""
 
 
 def load_env():

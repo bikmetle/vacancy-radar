@@ -235,19 +235,17 @@ def _login(email, get_code, max_attempts):
     return cookies, headers
 
 
-def login_from_env(email=None, auth_dir=DEFAULT_AUTH_DIR, terminal=False, telegram=None):
-    """`login()` with codes entered through Telegram when REDIS_URL is set, else on the terminal.
+def login_from_env(email=None, auth_dir=DEFAULT_AUTH_DIR, telegram=False):
+    """`login()` with the code asked on the terminal.
 
-    `telegram=True` forces Telegram (for the bot, which must never block on stdin);
-    `terminal=True` forces the terminal.
+    `telegram=True` asks for it in a Telegram message to the admin instead (scans run unattended
+    and must never wait on stdin).
     """
-    from . import bridge  # imported lazily so plain terminal use does not need redis running
-
     load_env()
     email = (email or os.getenv("HH_EMAIL", "")).strip()
-    if telegram is None:
-        telegram = not terminal and bridge.is_configured()
     if not telegram:
         return login(email, auth_dir)
-    tg = bridge.TelegramBridge()
-    return login(email, auth_dir, get_code=tg.code_getter(email), notify=tg.send)
+    from . import botapi  # imported lazily: botapi imports this module's LoginError
+
+    bot = botapi.BotAPI.from_env()
+    return login(email, auth_dir, get_code=bot.code_getter(email), notify=bot.notify)

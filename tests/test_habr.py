@@ -5,7 +5,7 @@ import json
 import pytest
 from sqlalchemy.orm import sessionmaker
 
-from hh import db, habr, scanner as hhscanner
+from hh import db, habr, scanner
 
 ADMIN = 42
 FIRST, SECOND = 1000000001, 1000000002
@@ -155,37 +155,10 @@ class TestClient:
         assert session.requests[0][0] == f"https://career.habr.com/vacancies/{FIRST}"
 
 
-class RecordingBot:
-    def __init__(self):
-        self.sent = []
-
-    async def send_message(self, chat_id, text):
-        self.sent.append(text)
-
-
 class TestInAScanRun:
-    def test_runs_after_hh_and_before_matching(self, async_redis, keys):
-        order, bot = [], RecordingBot()
-        scanner = hhscanner.Scanner(
-            bot, async_redis, keys, ADMIN,
-            scan_fn=lambda: order.append("hh") or "hh done",
-            habr_scan_fn=lambda: order.append("habr") or "1 new",
-            match_fn=lambda: order.append("match") or "",
-        )
-        asyncio.run(scanner.run())
-        assert order == ["hh", "habr", "match"]
-        assert "Habr Career: 1 new" in bot.sent
+    def test_is_one_of_the_job_sites_after_hh(self):
+        assert [failure for _, failure, _ in scanner.site_scans()][:2] == ["hh.ru scan", "Habr Career scan"]
 
-    def test_a_failure_is_reported_and_matching_still_runs(self, async_redis, keys):
-        order, bot = [], RecordingBot()
-
-        def boom():
-            raise RuntimeError("blocked")
-
-        scanner = hhscanner.Scanner(
-            bot, async_redis, keys, ADMIN, scan_fn=lambda: "hh done",
-            habr_scan_fn=boom, match_fn=lambda: order.append("match") or "",
-        )
-        asyncio.run(scanner.run())
-        assert order == ["match"]
-        assert "Habr Career scan failed: blocked" in bot.sent
+    def test_habr_scan_0_turns_it_off(self, monkeypatch):
+        monkeypatch.setenv("HABR_SCAN", "0")
+        assert "Habr Career scan" not in [failure for _, failure, _ in scanner.site_scans()]

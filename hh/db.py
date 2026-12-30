@@ -202,6 +202,14 @@ class TgVacancy(Base):
         return f"<TgVacancy {self.chat_id}/{self.message_id} {self.title!r} match={self.is_matching}>"
 
 
+class State(Base):
+    """Small values kept between runs, e.g. where `review` stopped."""
+    __tablename__ = "state"
+
+    key: Mapped[str] = mapped_column(String, primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+
+
 # Columns a re-scrape may overwrite. Everything else (match/tg/applied state, first_seen_at,
 # search_query) belongs to the pipeline and is left alone.
 SCRAPED_FIELDS = (
@@ -307,6 +315,19 @@ def save_company_contacts(session, key, name, data):
     return row
 
 
+def set_state(session, key, value):
+    """Remember `value` under `key`; None forgets it."""
+    row = session.get(State, key)
+    if value is None:
+        if row is not None:
+            session.delete(row)
+    elif row is None:
+        session.add(State(key=key, value=value))
+    else:
+        row.value = value
+    session.flush()
+
+
 def mark_sent(session, vacancy_id):
     """Mark a vacancy as sent to Telegram (i.e. seen)."""
     return _set_sent(session, _require(session, Vacancy, vacancy_id, "vacancy"))
@@ -382,6 +403,11 @@ def mark_tg_sent(session, vacancy_id):
 # ---------------------------------------------------------------------------
 # Reads
 # ---------------------------------------------------------------------------
+
+def get_state(session, key):
+    row = session.get(State, key)
+    return row.value if row else None
+
 
 def get_company_contacts(session, key):
     return session.get(CompanyContacts, key)

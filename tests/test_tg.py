@@ -296,7 +296,7 @@ class TestScanUnread:
         assert run(tg.scan(client, factory, max_messages=2)).new == 2
 
     def test_summary_without_groups_points_to_addgroup(self):
-        assert "/addgroup" in tg.TgScanResult().summary()
+        assert "groups add" in tg.TgScanResult().summary()
 
 
 class TestMarkRead:

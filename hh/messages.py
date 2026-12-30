@@ -1,4 +1,4 @@
-"""The texts the bot sends to Telegram (plain text, no markup)."""
+"""The texts sent to Telegram (plain text, no markup)."""
 
 TELEGRAM_TEXT_LIMIT = 4096
 

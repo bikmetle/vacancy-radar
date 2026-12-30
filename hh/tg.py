@@ -1,15 +1,15 @@
 """Vacancies from Telegram groups, read with the owner's own account (Telethon).
 
     Telegram folder (TG_FOLDER) + groups in `tg_groups`  ->  their UNREAD messages  ->  `tg_vacancies`
-        ->  step 1: is it a vacancy?  ->  step 2: does it fit the CV?  ->  contacts, cover letter, bot
+        ->  step 1: is it a vacancy?  ->  step 2: does it fit the CV?  ->  contacts, cover letter, message
 
 A bot account cannot read groups it is not a member of, so this logs in as a *user*
 (`python -m hh tg-setup`, once; the session is saved in `auth/`). Which chats are searched:
 
 * every group / channel in the Telegram folder named by `TG_FOLDER` (e.g. "Job"), added to the
   database automatically, and
-* any group, channel or *bot chat* added by hand with /addgroup (e.g. a vacancy bot whose digests
-  you receive). /delgroup disables one (also a folder one). Chats with people are never read.
+* any group, channel or *bot chat* added by hand with `python -m hh groups add` (e.g. a vacancy bot whose digests
+  you receive). `groups remove` disables one (also a folder one). Chats with people are never read.
 
 Only messages you have not read yet are taken, and each is taken once: a group remembers the id of
 the newest message already read. Once a group's messages are safely stored, the group is marked as
@@ -53,7 +53,7 @@ DESCRIPTION_HOSTS = ("teletype.in", "telegra.ph")  # pages that hold a vacancy's
 MAX_LINKED_PAGES = 2  # description pages opened per message
 LINKED_PAGE_LIMIT = 8000  # characters kept of one page
 MIN_TEXT_LENGTH = 80  # shorter messages are chatter, not vacancies
-MAX_LISTED = 40  # chats shown by /addgroup without arguments
+MAX_LISTED = 40  # chats shown by `groups add` without arguments
 
 
 class TgConfigError(Exception):
@@ -84,7 +84,7 @@ class TgScanResult:
 
     def summary(self):
         if not self.groups:
-            return "no groups to search yet. Add one with /addgroup."
+            return "no groups to search yet. Add one with `python -m hh groups add`."
         text = (
             f"Telegram scan finished in {self.seconds:.0f}s: {self.groups} groups"
             f"{f' ({self.new_groups} new from the folder)' if self.new_groups else ''}, "
@@ -343,7 +343,7 @@ async def scan(client, session_factory=None, folder=None, max_age=None, max_mess
     from TG_MARK_READ), but only once its messages are committed, and only if it is a group or channel.
 
     `folder` is the Telegram folder whose groups are added to the database first (new ones only:
-    groups already there, e.g. disabled with /delgroup, are left as they are).
+    groups already there, e.g. disabled with `groups remove`, are left as they are).
     """
     session_factory = session_factory or db.Session
     cutoff = db.utcnow() - timedelta(days=max_age or max_age_days())
@@ -441,10 +441,10 @@ async def _store_message(session, result, chat_id, title, username, message, pos
 
 
 class TgSource:
-    """The Telethon account as used by the bot: connects when needed, one use at a time.
+    """The Telethon account as used by the scanner: connects when needed, one use at a time.
 
     A connection is opened per operation and closed afterwards, so the session file is only
-    held while something is being read, and /addgroup cannot collide with a running scan.
+    held while something is being read, `groups add` takes the scan lock, so it cannot collide with a running scan.
     """
 
     def __init__(self, session_factory=None, client_factory=None):
@@ -460,8 +460,7 @@ class TgSource:
             try:
                 if not await client.is_user_authorized():
                     raise TgConfigError(
-                        "the Telegram account is not logged in. Run `python -m hh tg-setup` "
-                        "(in Docker: `docker compose run --rm bot python -m hh tg-setup`) once."
+                        "the Telegram account is not logged in. Run `python -m hh tg-setup` once."
                     )
                 yield client
             finally:

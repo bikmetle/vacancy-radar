@@ -392,7 +392,7 @@ def match_pending(client, model, cv, session_factory=None, limit=DEFAULT_LIMIT,
     `source` picks what is judged: hh.ru vacancies (default), or for Telegram messages
     `TG_CLASSIFY_SOURCE` (step 1: is it a vacancy) / `TG_SOURCE` (step 2: does it fit the CV).
 
-    Blocking (runs its own event loop; the bot calls it from a worker thread). Up to
+    Blocking (runs its own event loop; the scanner calls it from a worker thread). Up to
     `concurrency` requests are in flight at once.
     """
     return asyncio.run(_match_pending(client, model, cv, session_factory or db.Session,
@@ -400,7 +400,7 @@ def match_pending(client, model, cv, session_factory=None, limit=DEFAULT_LIMIT,
 
 
 def run_job(limit=None, source=None):
-    """The job used by the bot (`source=TG_SOURCE` for Telegram messages).
+    """The job used by the scanner (`source=TG_SOURCE` for Telegram messages).
 
     The CV is loaded first, so a missing CV.txt is reported on the very first run instead of
     only once there are vacancies to check. The API key is needed only when there is work.
@@ -444,7 +444,7 @@ class TgJobResult:
 
 
 def run_tg_job(limit=None):
-    """The job used by the bot for Telegram messages: step 1 (is it a vacancy), then step 2 (does it fit the CV).
+    """The job used by the scanner for Telegram messages: step 1 (is it a vacancy), then step 2 (does it fit the CV).
 
     Like `run_job`, the CV is loaded first and the API key is needed only when there is work.
     """

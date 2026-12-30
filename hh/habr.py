@@ -6,7 +6,7 @@ Both are public, so no login is needed. The search API gives the structured fiel
 description is only on the vacancy page (its JSON-LD posting).
 
 The rows go into the same `vacancies` table as hh.ru ones, so matching against the CV, sending
-and /review treat them alike. Habr ids start at 1 000 000 000, far above hh.ru ids.
+and `review` treat them alike. Habr ids start at 1 000 000 000, far above hh.ru ids.
 `employer_id` is left empty: Habr company ids are unrelated to hh.ru employer ids, which key
 the company contacts cache.
 """
@@ -166,6 +166,6 @@ def scan(habr, session_factory=None, max_pages=DEFAULT_MAX_PAGES, delay=DEFAULT_
 
 
 def run_job():
-    """The full job used by the bot: make sure the DB exists, scan."""
+    """The full job used by the scanner: make sure the DB exists, scan."""
     db.init_db()
     return scan(Habr(), max_pages=int(os.getenv("HABR_SCAN_PAGES") or DEFAULT_MAX_PAGES))

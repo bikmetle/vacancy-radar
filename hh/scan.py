@@ -94,9 +94,9 @@ def scan(hh, session_factory=None, max_pages=DEFAULT_MAX_PAGES, delay=DEFAULT_DE
 
 
 def run_job():
-    """The full job used by the bot: make sure the DB exists, log in if needed, scan.
+    """The full job used by the scanner: make sure the DB exists, log in if needed, scan.
 
-    Login codes are requested through Telegram (the bot must never wait on stdin).
+    Login codes are requested through Telegram (a scan run by cron cannot ask on stdin).
     """
     db.init_db()
     hh = HH.from_auth_dir(telegram=True)

@@ -7,7 +7,7 @@ it needs (`get_search_page`, `get_vacancy`). The search API gives salary, experi
 description is in the schema.org JobPosting of the job page.
 
 Jobs go into the `vacancies` table next to the hh.ru ones, under the *negative* founditgulf job id
-(the two sites number their vacancies independently), so matching, sending and /review treat them
+(the two sites number their vacancies independently), so matching, sending and `review` treat them
 like any other vacancy.
 """
 import json
@@ -206,7 +206,7 @@ def _list(name):
 
 
 def run_job(session_factory=None, delay=DEFAULT_DELAY):
-    """The job used by the bot: one search as configured in .env (FG_*), new jobs stored."""
+    """The job used by the scanner: one search as configured in .env (FG_*), new jobs stored."""
     db.init_db()
     query = os.getenv("FG_QUERY", "").strip() or DEFAULT_QUERY
     hh = Foundit(search_params(

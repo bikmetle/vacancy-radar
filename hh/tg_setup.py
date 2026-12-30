@@ -2,7 +2,7 @@
 
     1. asks for TG_API_ID / TG_API_HASH (from https://my.telegram.org/apps) and saves them to .env
     2. logs the account in with Telethon (phone, code, 2FA password), session saved to auth/
-    3. lists the account's groups and channels, so you know what /addgroup can find
+    3. lists the account's groups and channels, so you know what `groups add` can find
 
 Safe to run again: existing values are offered as defaults, and a session that is already logged in is kept.
 Secrets are never printed.
@@ -102,8 +102,6 @@ def main():
         print(f"Your groups and channels (first {len(groups)}):")
         for g in groups:
             print(f"  {g.chat_id:>16}  {g.title}" + (f"  (@{g.username})" if g.username else ""))
-        print("\nNext: run the bot and send it  /addgroup <part of the title or the id>")
+        print("\nNext: python -m hh groups add <part of the title or the id>")
     else:
-        print("This account is in no groups or channels yet. Join the vacancy groups first, then use /addgroup in the bot.")
-    print("\nOn the VPS: copy .env values (TG_API_ID, TG_API_HASH) and auth/telegram.session there; "
-          "or run `docker compose run --rm bot python -m hh tg-setup` on the server.")
+        print("This account is in no groups or channels yet. Join the vacancy groups first, then run `python -m hh groups add`.")

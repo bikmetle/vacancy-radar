@@ -4,6 +4,4 @@ beautifulsoup4
 python-dotenv
 openai
 sqlalchemy
-aiogram
-redis
 telethon

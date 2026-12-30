@@ -192,10 +192,10 @@ class HH:
         self.session.cookies.update(self.cookies)
 
     @classmethod
-    def from_auth_dir(cls, auth_dir=DEFAULT_AUTH_DIR, telegram=None):
+    def from_auth_dir(cls, auth_dir=DEFAULT_AUTH_DIR, telegram=False):
         """Client from saved credentials; logs in (and saves them) if they are missing or expired.
 
-        `telegram` is passed to `login_from_env` (True = always ask for the code via Telegram).
+        `telegram` is passed to `login_from_env` (True = ask for the code via Telegram).
         """
         try:
             hh = cls(*load_auth(auth_dir))

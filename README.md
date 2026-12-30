@@ -1,32 +1,35 @@
 # vacancy-radar
 
-A Telegram bot that watches [hh.ru](https://hh.ru), [Habr Career](https://career.habr.com), [founditgulf.com](https://www.founditgulf.com)
+A scanner that watches [hh.ru](https://hh.ru), [Habr Career](https://career.habr.com), [founditgulf.com](https://www.founditgulf.com), [bayt.com](https://www.bayt.com)
 and your Telegram job groups, asks an LLM which vacancies fit your CV, and sends you the ones that do, with company contacts and a draft cover letter.
 
 ```
-scan hh.ru + Habr Career + founditgulf  ->  store in SQLite  ->  LLM matches against CV.txt  ->  find company contacts  ->  send to Telegram
+scan hh.ru + Habr Career + founditgulf + bayt  ->  store in SQLite  ->  LLM matches against CV.txt  ->  find company contacts  ->  send to Telegram
 ```
 
 The same pipeline then runs over the unread messages of your Telegram groups (optional), with one extra
 step first: is this message a vacancy at all?
 
-## Bot commands
+One run scans everything, sends the matches and a short report to your Telegram, and exits. Cron (or you) starts
+it; nothing has to keep running.
 
-Only the user in `TG_ADMIN_ID` is answered.
+## Commands
 
 | Command | What it does |
 | --- | --- |
-| `/check` | Scan now (a scan also starts daily at each of `HH_SCAN_TIMES`) |
-| `/review` | Page through the vacancies judged not matching; `/review reset` starts over |
-| `/groups` | List the Telegram groups being read |
-| `/addgroup [title, id, @name or link]` | Add a group, channel or bot chat; alone, lists your groups |
-| `/delgroup <id>` | Stop reading a group |
+| `python -m hh scan` | Scan now |
+| `python -m hh review` | Send the next vacancies judged not matching; `--reset` starts over |
+| `python -m hh groups` | List the Telegram groups being read |
+| `python -m hh groups add [title, id, @name or link]` | Add a group, channel or bot chat; alone, lists your groups |
+| `python -m hh groups remove <id>` | Stop reading a group |
+| `python -m hh login` | Log in to hh.ru by hand |
 
-When hh.ru emails a login code, the bot asks for it: reply to that message with the code.
+When hh.ru emails a login code during a scan, you get a Telegram message asking for it: reply to that message with
+the code. The scan waits 15 minutes.
 
 ## Setup
 
-You need Python 3.12+, Redis, a Telegram bot token from [@BotFather](https://t.me/BotFather) and an
+You need Python 3.12+, Linux or macOS, a Telegram bot token from [@BotFather](https://t.me/BotFather) and an
 OpenAI-compatible LLM endpoint.
 
 ```bash
@@ -34,12 +37,20 @@ python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 cp .env.sample .env        # then fill it in
 # put your CV as plain text into CV.txt
-python -m hh bot
+python -m hh scan
 ```
+
+To scan every 6 hours, add this with `crontab -e` (use the path of your clone):
+
+```
+0 */6 * * * cd /path/to/vacancy-radar && .venv/bin/python -m hh scan >> logs/scan.log 2>&1
+```
+
+Create `logs/` first. A lock keeps runs from overlapping; runs missed while the machine is off are not made up.
 
 To read Telegram groups as well, create an app at <https://my.telegram.org/apps> and run
 `python -m hh tg-setup` once. It saves the keys to `.env` and logs your account in. Then add groups with
-`/addgroup`, or set `TG_FOLDER` to the name of a Telegram folder that holds them.
+`python -m hh groups add`, or set `TG_FOLDER` to the name of a Telegram folder that holds them.
 
 ## Configuration (`.env`)
 
@@ -47,10 +58,8 @@ To read Telegram groups as well, create an app at <https://my.telegram.org/apps>
 | --- | --- |
 | `HH_EMAIL` | Your hh.ru account email |
 | `OPENAI_KEY`, `OPENAI_MODEL`, `AI_BASE_URL` | LLM access; the base URL is optional |
-| `DOCKER_AI_BASE_URL` | Docker only: LLM address seen from the container (default: Caddy on the host) |
 | `TG_BOT_TOKEN`, `TG_ADMIN_ID` | The bot, and your numeric Telegram user id |
-| `REDIS_URL` | Redis, used for login codes and the schedule |
-| `HH_SCAN_TIMES` | Daily scan times, UTC (default `06:00,10:00`) |
+| `HH_CODE_TIMEOUT` | Seconds a scan waits for the hh.ru login code (default 900) |
 | `HH_SCAN_PAGES` | Search result pages per scan (default 10) |
 | `HABR_SCAN` | `0` turns off the Habr Career scan (on by default, no login needed) |
 | `HABR_SCAN_PAGES` | Habr Career result pages per scan, 25 vacancies each (default 10) |
@@ -62,7 +71,7 @@ To read Telegram groups as well, create an app at <https://my.telegram.org/apps>
 | `FG_EXPERIENCE` | Years of experience, comma-separated, e.g. `3,4,5` (default: any) |
 | `FG_FRESHNESS_DAYS`, `FG_SCAN_PAGES` | Only jobs this recent (default 3), 20 per page (default 10 pages) |
 | `BAYT_SCAN` | `1` turns on the bayt.com search (off by default: it gets past the site's bot check by looking like a browser, so bayt.com may block your IP) |
-| `BAYT_QUERY`, `BAYT_LOCATIONS` | Search words (default `python`), countries as in the site's URLs (default `uae,saudi-arabia,qatar,oman`) |
+| `BAYT_QUERY`, `BAYT_LOCATIONS` | Search words (default `python`), countries as in the site's URLs (default `uae,saudi-arabia,qatar,oman,bahrain,kuwait`) |
 | `BAYT_FRESHNESS_DAYS`, `BAYT_SCAN_PAGES` | 1, 7 (default) or 30 days; result pages per country (default 5) |
 | `TG_API_ID`, `TG_API_HASH` | Telegram account access (groups are skipped without them) |
 | `TG_FOLDER` | Telegram folder whose groups are read |
@@ -74,23 +83,9 @@ Optional: `HH_DB_URL`, `CV_PATH`, `TG_SESSION`.
 `.env`, `CV.txt`, `vacancies.db` and `auth/` are git-ignored. `auth/` holds your Telegram session, which
 gives full access to the account, so treat it like a password.
 
-## Run with Docker
-
-```bash
-docker compose up -d --build
-```
-
-Compose runs the bot and Redis, mounts `./auth` and `./CV.txt`, and keeps the database in the `data`
-volume. Set `APP_UID=$(id -u)` in `.env` if your host user id is not 1000.
-
-The Telegram setup inside Docker: `docker compose run --rm bot python -m hh tg-setup`.
-
-The LLM is reached through the Caddy installed on the host (next section). Without it, set
-`DOCKER_AI_BASE_URL` to an address the container can reach.
-
 ## The global Caddy
 
-One Caddy runs on the server as a systemd service and is shared by all projects there. This project
+`caddy/` is optional: it sets up an LLM proxy on a server. One Caddy runs there as a systemd service and is shared by all projects there. This project
 contributes one site: a proxy that maps OpenAI-style paths to opencode.ai.
 
 Install or update it on the server (Ubuntu / Debian with Docker), safe to repeat:
@@ -135,24 +130,15 @@ For a new port:
 If another web server on the host already owns ports 80 and 443 (nginx, for example), Caddy cannot serve
 domains on them. Use another port, or proxy to Caddy from that server.
 
-## Deploy
-
-On the server, in a clone of this repository with `.env`, `CV.txt` and `auth/` copied over:
-
-```bash
-git pull
-sudo caddy/install.sh      # first time, and when caddy/ changed
-docker compose up -d --build --remove-orphans
-```
-
 ## Project layout
 
 | Path | Content |
 | --- | --- |
-| `hh/__main__.py` | Command line: `login`, `bot`, `tg-setup`, `tg-login` |
-| `hh/bot.py` | Telegram bot: commands, login code relay, startup |
-| `hh/scanner.py` | Schedule, and the steps of one scan run |
-| `hh/delivery.py` | Sends matches and `/review` pages |
+| `hh/__main__.py` | Command line |
+| `hh/scanner.py` | One scan run, the main process |
+| `hh/commands.py` | `review` and `groups` |
+| `hh/botapi.py` | Telegram Bot API: sending, waiting for the login code |
+| `hh/delivery.py` | Sends matches and `review` pages |
 | `hh/messages.py` | Message texts |
 | `hh/scan.py`, `hh/client.py`, `hh/auth.py` | hh.ru: search, vacancy pages, login |
 | `hh/habr.py` | Habr Career: search and vacancy pages |
@@ -161,7 +147,6 @@ docker compose up -d --build --remove-orphans
 | `hh/matcher.py` | LLM: vacancy check, CV match, cover letter |
 | `hh/contacts.py` | Company contact search |
 | `hh/db.py` | SQLAlchemy models and queries (SQLite) |
-| `hh/bridge.py` | Redis link between the login process and the bot |
 | `hh/config.py` | Paths and `.env` loading |
 | `caddy/` | Global Caddy config and install script |
 | `auto-apply.py`, `test.py` | Older standalone scripts, not part of the package |

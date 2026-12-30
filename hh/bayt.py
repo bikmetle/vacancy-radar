@@ -12,7 +12,7 @@ used. Should the check show up anyway, it is reported as `BaytBlockedError`. The
 `BAYT_SCAN=1`.
 
 Jobs go into the `vacancies` table next to the hh.ru ones, under `ID_OFFSET` + the bayt job id
-(bayt ids are in the same range as hh.ru ids), so matching, sending and /review treat them like any
+(bayt ids are in the same range as hh.ru ids), so matching, sending and `review` treat them like any
 other vacancy.
 """
 import logging
@@ -37,7 +37,7 @@ TIMEOUT = 30  # seconds
 
 DEFAULT_QUERY = "python"
 # countries as they appear in the site's URLs; "international" is all of them
-DEFAULT_LOCATIONS = ("uae", "saudi-arabia", "qatar", "oman")
+DEFAULT_LOCATIONS = ("uae", "saudi-arabia", "qatar", "oman", "bahrain", "kuwait")
 DEFAULT_FRESHNESS_DAYS = 7
 DEFAULT_MAX_PAGES = 5
 
@@ -202,7 +202,7 @@ class Bayt:
 
 
 def run_job(session_factory=None, delay=DEFAULT_DELAY):
-    """The job used by the bot: one search as configured in .env (BAYT_*), new jobs stored."""
+    """The job used by the scanner: one search as configured in .env (BAYT_*), new jobs stored."""
     db.init_db()
     query = os.getenv("BAYT_QUERY", "").strip() or DEFAULT_QUERY
     locations = [part.strip() for part in os.getenv("BAYT_LOCATIONS", "").split(",") if part.strip()]

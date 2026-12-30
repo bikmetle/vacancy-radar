@@ -233,42 +233,24 @@ class TestLoginFromEnv:
         monkeypatch.setattr(auth, "login", lambda *a, **k: calls.append((a, k)) or ([], []))
         return calls
 
-    def test_terminal_when_redis_not_configured(self, calls):
+    def test_terminal_by_default(self, calls):
         auth.login_from_env("me@example.com")
         assert calls == [(("me@example.com", auth.DEFAULT_AUTH_DIR), {})]
 
-    def test_terminal_flag_overrides_redis(self, calls, monkeypatch):
-        monkeypatch.setenv("REDIS_URL", "redis://x")
-        auth.login_from_env("me@example.com", terminal=True)
-        assert "get_code" not in calls[0][1]
+    def test_telegram_asks_the_admin(self, calls, monkeypatch):
+        from hh import botapi
 
-    def test_telegram_flag_forces_telegram_without_redis_url(self, calls, monkeypatch):
-        from hh import bridge
-
-        class StubBridge:
-            def code_getter(self, email):
-                return "getter"
-
-            def send(self, text):
-                pass
-
-        monkeypatch.setattr(bridge, "TelegramBridge", StubBridge)
-        auth.login_from_env("me@example.com", telegram=True)   # REDIS_URL is not set
-        assert calls[0][1]["get_code"] == "getter"
-
-    def test_telegram_when_redis_configured(self, calls, monkeypatch):
-        from hh import bridge
-
-        class StubBridge:
-            def code_getter(self, email):
-                return f"getter-for-{email}"
-
-            def send(self, text):
-                pass
-
-        monkeypatch.setenv("REDIS_URL", "redis://x")
-        monkeypatch.setattr(bridge, "TelegramBridge", StubBridge)
-        auth.login_from_env("me@example.com")
+        monkeypatch.setenv("TG_BOT_TOKEN", "1:t")
+        monkeypatch.setenv("TG_ADMIN_ID", "42")
+        monkeypatch.setattr(botapi.BotAPI, "code_getter", lambda self, email: f"getter-for-{email}")
+        auth.login_from_env("me@example.com", telegram=True)
         kwargs = calls[0][1]
         assert kwargs["get_code"] == "getter-for-me@example.com"
         assert callable(kwargs["notify"])
+
+    def test_telegram_needs_the_bot_settings(self, calls):
+        from hh.config import ConfigError
+
+        with pytest.raises(ConfigError, match="TG_BOT_TOKEN"):
+            auth.login_from_env("me@example.com", telegram=True)
+        assert calls == []
