@@ -23,6 +23,13 @@ class FakeLLM:
         self.answers, self.default = answers or {}, default or answer()
         self.calls = []
         self.chat = SimpleNamespace(completions=self)
+        self.closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.closed = True
 
     async def create(self, model, messages):
         await asyncio.sleep(0)
@@ -125,6 +132,15 @@ class TestCoverLetter:
         with pytest.raises(ValueError):
             matcher.parse_cover_letter(text)
 
+    def test_client_is_closed_after_a_letter(self, factory, monkeypatch, tmp_path):
+        llm = FakeLLM(default=self.LETTER)
+        (tmp_path / "cv.txt").write_text(CV)
+        monkeypatch.setenv("CV_PATH", str(tmp_path / "cv.txt"))
+        monkeypatch.setattr(matcher, "make_client", lambda: llm)
+        add(factory, 1)
+        matcher.cover_letter_for(get(factory, 1))
+        assert llm.closed
+
     def test_cv_and_vacancy_are_sent_and_both_languages_come_back(self, factory):
         add(factory, 1)
         llm = FakeLLM(default=self.LETTER)
@@ -146,6 +162,7 @@ class TestMatchPending:
         assert (b.is_matching, b.match_score, b.match_reason) == (False, 15, "needs Go")
         assert a.matched_at is not None
         assert a.sent_to_tg is False  # sending is a separate step
+        assert llm.closed  # its connections cannot outlive the event loop
 
     def test_already_judged_vacancies_are_skipped(self, factory):
         add(factory, 1, 2)

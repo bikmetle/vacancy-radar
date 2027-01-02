@@ -297,7 +297,8 @@ def cover_letter_for(vacancy, describe=describe_vacancy):
     model = os.getenv("OPENAI_MODEL") or DEFAULT_MODEL
 
     async def go():
-        return await write_cover_letter(make_client(), model, cv, vacancy, describe)
+        async with make_client() as client:  # closed while its event loop still runs
+            return await write_cover_letter(client, model, cv, vacancy, describe)
 
     return asyncio.run(go())
 
@@ -393,10 +394,15 @@ def match_pending(client, model, cv, session_factory=None, limit=DEFAULT_LIMIT,
     `TG_CLASSIFY_SOURCE` (step 1: is it a vacancy) / `TG_SOURCE` (step 2: does it fit the CV).
 
     Blocking (runs its own event loop; the scanner calls it from a worker thread). Up to
-    `concurrency` requests are in flight at once.
+    `concurrency` requests are in flight at once. `client` is closed afterwards: its connections
+    belong to this event loop and cannot be used in another.
     """
-    return asyncio.run(_match_pending(client, model, cv, session_factory or db.Session,
-                                      limit, max_failures, concurrency, source or HH_SOURCE))
+    async def go():
+        async with client:
+            return await _match_pending(client, model, cv, session_factory or db.Session,
+                                        limit, max_failures, concurrency, source or HH_SOURCE)
+
+    return asyncio.run(go())
 
 
 def run_job(limit=None, source=None):
