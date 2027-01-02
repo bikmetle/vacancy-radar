@@ -27,6 +27,23 @@ it; nothing has to keep running.
 When hh.ru emails a login code during a scan, you get a Telegram message asking for it: reply to that message with
 the code. The scan waits 15 minutes.
 
+## Running by hand
+
+To start a run without waiting for cron:
+
+```bash
+cd /path/to/vacancy-radar
+.venv/bin/python -m hh scan
+```
+
+It does the same as a cron run. To also keep the output in the cron log:
+
+```bash
+.venv/bin/python -m hh scan 2>&1 | tee -a logs/scan.log
+```
+
+A run does not start while another one, by hand or from cron, is still going.
+
 ## Setup
 
 You need Python 3.12+, Linux or macOS, a Telegram bot token from [@BotFather](https://t.me/BotFather) and an
